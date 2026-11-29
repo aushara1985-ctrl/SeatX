@@ -316,12 +316,19 @@ const AR_MONTHS = ['يناير','فبراير','مارس','أبريل','مايو
 const EN_MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 const TICKET_SVG = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8a2 2 0 0 0 2-2h14a2 2 0 0 0 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 0-2 2H5a2 2 0 0 0-2-2v-2a2 2 0 0 0 0-4z"/><path d="M14 6v12" stroke-dasharray="2 2"/></svg>';
 function xDateBox(raw: string | null | undefined): string {
-  const d = raw ? new Date(raw) : null;
+  const str = String(raw || '').trim();
+  // Date-only values (e.g. "2026-11-29") show day + month, never an invented time.
+  const dOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(str);
+  if (dOnly) {
+    const mi = parseInt(dOnly[2], 10) - 1;
+    if (mi >= 0 && mi < 12) return `<div class="x-date"><b>${parseInt(dOnly[3], 10)}</b><span data-en="${EN_MONTHS[mi]}">${AR_MONTHS[mi]}</span></div>`;
+  }
+  const d = str ? new Date(str) : null;
   if (!d || isNaN(d.getTime())) return `<div class="x-date x-date-i">${TICKET_SVG}</div>`;
-  const hh = d.getUTCHours() + 3; // Riyadh
-  const mm = d.getUTCMinutes();
-  const time = (hh % 24 || mm) ? `<em>${String(hh % 24).padStart(2, '0')}:${String(mm).padStart(2, '0')}</em>` : '';
-  return `<div class="x-date"><b>${d.getUTCDate()}</b><span data-en="${EN_MONTHS[d.getUTCMonth()]}">${AR_MONTHS[d.getUTCMonth()]}</span>${time}</div>`;
+  const hasTime = /\d:\d/.test(str);
+  const r = new Date(d.getTime() + 3 * 3600_000); // Riyadh (UTC+3, no DST)
+  const time = hasTime ? `<em>${String(r.getUTCHours()).padStart(2, '0')}:${String(r.getUTCMinutes()).padStart(2, '0')}</em>` : '';
+  return `<div class="x-date"><b>${r.getUTCDate()}</b><span data-en="${EN_MONTHS[r.getUTCMonth()]}">${AR_MONTHS[r.getUTCMonth()]}</span>${time}</div>`;
 }
 const X_CATS: [string, string, string][] = [
   ['any', 'أي فئة', 'Any category'], ['vip', 'VIP', 'VIP'], ['premium', 'بريميوم', 'Premium'],
