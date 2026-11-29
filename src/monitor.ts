@@ -1,3 +1,6 @@
+import { recordReturn } from './returns';
+import { postReturnToTelegram } from './telegram';
+import { matchesPrefs, prefsReminderAr } from './alert-prefs';
 import crypto from 'crypto';
 import { pool, notDemoSql } from './db';
 import { sendAlert, sendAlertWithAgentMessage } from './notify';
@@ -262,6 +265,13 @@ export async function checkEvent(ev: Event): Promise<void> {
         transitionMsg = `📊 ${ev.title} — تغيّر في حالة المقاعد`;
       }
       await logActivity(ev.id, 'status_change', transitionMsg);
+      // Real return → log it (feeds «متى ترجع التذاكر عادة») and post it to
+      // the matching Telegram channels. Both are best-effort, never block.
+      if (nowStatus === 'available' && wasStatus !== 'available') {
+        recordReturn(ev.id, wasStatus).then(rid => {
+          if (rid != null) postReturnToTelegram(ev, 'ret:' + rid).catch(() => {});
+        }).catch(() => {});
+      }
     }
 
     // --- Phase 2 Smart Detection Agent gate ---
@@ -312,8 +322,14 @@ export async function checkEvent(ev: Event): Promise<void> {
     const shouldSend = trigger && (agentCrashed || agentSaysSend);
 
     if (shouldSend) {
-      const subs = await pool.query('SELECT email FROM subscriptions WHERE event_id=$1', [ev.id]);
+      const subs = await pool.query('SELECT email, seat_category, max_price FROM subscriptions WHERE event_id=$1', [ev.id]);
       for (const sub of subs.rows) {
+        // Seat category / price cap. Sources do not expose category or price
+        // to us today, so the detection detail is null and matchesPrefs()
+        // passes — the preference is repeated in the alert instead.
+        const prefs = { seatCategory: sub.seat_category || null, maxPrice: sub.max_price ?? null };
+        if (!matchesPrefs(prefs, null)) continue;
+        const prefsNote = prefsReminderAr(prefs) || undefined;
         try {
           if (agentMessage) {
             await sendAlertWithAgentMessage(
@@ -324,6 +340,7 @@ export async function checkEvent(ev: Event): Promise<void> {
                 detectedSignals: finalSignals.positiveSignals,
                 url: ev.event_url,
                 recipientEmail: sub.email,
+                prefsNote,
               },
               agentMessage
             );
@@ -335,6 +352,7 @@ export async function checkEvent(ev: Event): Promise<void> {
               detectedSignals: finalSignals.positiveSignals,
               url: ev.event_url,
               recipientEmail: sub.email,
+              prefsNote,
             });
           }
           if (agentDecision) {

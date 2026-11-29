@@ -378,6 +378,16 @@ export async function setupDB(): Promise<void> {
 `ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS last_alert_sent_at TIMESTAMPTZ`,
     // First visit source (utm_*/src) of the watch, so each sign-up traces back to the post that brought it.
     `ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS utm TEXT`,
+    // Alert preferences (seat category + price cap). NULL = any / no cap, so
+    // every pre-existing alert keeps firing exactly as before.
+    `ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS seat_category TEXT`,
+    `ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS max_price INTEGER`,
+    // Real ticket-return log (one row per detected return). Feeds the
+    // «متى ترجع التذاكر عادة» insight once enough real data exists.
+    `CREATE TABLE IF NOT EXISTS ticket_returns (id SERIAL PRIMARY KEY, event_id INTEGER REFERENCES events(id) ON DELETE CASCADE, from_status TEXT, detected_at TIMESTAMPTZ DEFAULT NOW())`,
+    `CREATE INDEX IF NOT EXISTS ticket_returns_event_idx ON ticket_returns(event_id, detected_at)`,
+    // Telegram auto-post dedupe: one post per channel per return.
+    `CREATE TABLE IF NOT EXISTS telegram_posts (id SERIAL PRIMARY KEY, channel TEXT NOT NULL, post_key TEXT NOT NULL, event_id INTEGER, posted_at TIMESTAMPTZ DEFAULT NOW(), UNIQUE(channel, post_key))`,
     // The UNIQUE(event_id,email) in the CREATE TABLE only applies to fresh DBs;
     // the live prod table predates it, so /api/subscribe's ON CONFLICT threw
     // "no unique or exclusion constraint matching the ON CONFLICT specification"

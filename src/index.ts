@@ -1,3 +1,5 @@
+import { parseAlertPrefs } from './alert-prefs';
+import { getReturnInsight } from './returns';
 import { sendWelcomeOnce, runTrialReminders } from './lifecycle';
 import express, { Request, Response } from 'express';
 import { POSTHOG_TAG } from './posthog';
@@ -291,6 +293,87 @@ function renderTrendingCard(e: any): string {
       <div class="tcard-watchers"><em>${watchersStr}</em> يراقبون</div>
     </div>
   </a>`;
+}
+
+// =============================================================================
+// MIX DESIGN (B board + A ticket) — approved by Ali 28 Nov 2026.
+// Server-rendered ticket rows. Real events only; no counts on trending.
+// =============================================================================
+const AR_TITLE_MAP: [RegExp, string][] = [
+  [/\bAl[- ]?Nassr\b/gi, 'النصر'], [/\bAl[- ]?Hilal\b/gi, 'الهلال'],
+  [/\bAl[- ]?Ittihad\b/gi, 'الاتحاد'], [/\bAl[- ]?Ahli\b/gi, 'الأهلي'],
+  [/\bAl[- ]?Qadsiah\b/gi, 'القادسية'], [/\bAl[- ]?Shabab\b/gi, 'الشباب'],
+  [/\bAl[- ]?Ettifaq\b/gi, 'الاتفاق'], [/\bAl[- ]?Taawoun\b/gi, 'التعاون'],
+  [/\bRiyadh Season\b/gi, 'موسم الرياض'], [/\bBoulevard World\b/gi, 'بوليفارد وورلد'],
+  [/\bBoulevard City\b/gi, 'بوليفارد سيتي'], [/\s+vs\.?\s+/gi, ' × '],
+];
+function arTitle(t: string): string {
+  let s = String(t || '');
+  for (const [re, ar] of AR_TITLE_MAP) s = s.replace(re, ar);
+  return s;
+}
+const AR_MONTHS = ['يناير','فبراير','مارس','أبريل','مايو','يونيو','يوليو','أغسطس','سبتمبر','أكتوبر','نوفمبر','ديسمبر'];
+const EN_MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+const TICKET_SVG = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8a2 2 0 0 0 2-2h14a2 2 0 0 0 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 0-2 2H5a2 2 0 0 0-2-2v-2a2 2 0 0 0 0-4z"/><path d="M14 6v12" stroke-dasharray="2 2"/></svg>';
+function xDateBox(raw: string | null | undefined): string {
+  const d = raw ? new Date(raw) : null;
+  if (!d || isNaN(d.getTime())) return `<div class="x-date x-date-i">${TICKET_SVG}</div>`;
+  const hh = d.getUTCHours() + 3; // Riyadh
+  const mm = d.getUTCMinutes();
+  const time = (hh % 24 || mm) ? `<em>${String(hh % 24).padStart(2, '0')}:${String(mm).padStart(2, '0')}</em>` : '';
+  return `<div class="x-date"><b>${d.getUTCDate()}</b><span data-en="${EN_MONTHS[d.getUTCMonth()]}">${AR_MONTHS[d.getUTCMonth()]}</span>${time}</div>`;
+}
+const X_CATS: [string, string, string][] = [
+  ['any', 'أي فئة', 'Any category'], ['vip', 'VIP', 'VIP'], ['premium', 'بريميوم', 'Premium'],
+  ['cat1', 'الفئة الأولى', 'Category 1'], ['cat2', 'الفئة الثانية', 'Category 2'],
+  ['cat3', 'الفئة الثالثة', 'Category 3'], ['family', 'العائلات', 'Family'],
+];
+function xPrefsFields(idSfx: string): string {
+  return `<div class="x-prefs">
+      <label class="x-lbl" for="cat-${idSfx}" data-en="Seat category">درجة المقاعد</label>
+      <select class="x-in" id="cat-${idSfx}">${X_CATS.map(([v, ar, en]) => `<option value="${v}" data-en="${en}">${ar}</option>`).join('')}</select>
+      <label class="x-lbl" for="max-${idSfx}" data-en="Max price per ticket (SAR, optional)">أعلى سعر للتذكرة بالريال (اختياري)</label>
+      <input class="x-in" id="max-${idSfx}" type="text" inputmode="numeric" maxlength="6" placeholder="مثال: 300" data-en-ph="e.g. 300"/>
+    </div>`;
+}
+function renderTicketRow(e: any, pfx: string, rank?: number): string {
+  const st = e.status === 'available' ? 'open' : e.status === 'maybe_available' ? 'maybe' : 'sold';
+  const stAr = st === 'open' ? 'مقاعد متاحة الآن' : st === 'maybe' ? 'ممكن ترجع · غير مؤكّد' : 'نفدت · نراقب رجوعها';
+  const stEn = st === 'open' ? 'Seats available now' : st === 'maybe' ? 'Might return · unconfirmed' : 'Sold out · watching for returns';
+  const title = String(e.title || '');
+  const where = [e.location ? escapeHtml(e.location) : ''].filter(Boolean).join(' · ');
+  const src = e.source_name ? `<small>${escapeHtml(e.source_name)}</small>` : '';
+  const sfx = `${pfx}-${e.id}`;
+  const band = e.demand_band || 'low';
+  const heat = band === 'very_high' || band === 'high' ? 3 : band === 'medium' ? 2 : 1;
+  const heatAr = heat === 3 ? 'طلب عالي' : heat === 2 ? 'طلب متوسط' : 'طلب هادئ';
+  const heatEn = heat === 3 ? 'High demand' : heat === 2 ? 'Medium demand' : 'Calm demand';
+  const lead = rank != null
+    ? `<div class="x-lead"><i class="x-rk">#${String(rank).padStart(2, '0')}</i>${xDateBox(e.event_date)}</div>`
+    : xDateBox(e.event_date);
+  const stub = st === 'open'
+    ? `<a class="x-act" href="${escapeHtml(e.event_url || '#')}" target="_blank" rel="noopener"><span data-en="Book on the official site">احجز من المصدر الرسمي</span> ↗</a>`
+    : `<button type="button" class="x-act" onclick="xOpen('${sfx}')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg><span data-en="Alert me">نبّهني</span></button>
+    <div class="x-drawer"><div><div class="x-d-in">
+      <label class="x-lbl" for="em-${sfx}" data-en="Your email for the alert">بريدك للتنبيه</label>
+      <div class="x-mail"><input class="x-in" type="email" id="em-${sfx}" placeholder="your@email.com" autocomplete="email"/><button type="button" onclick="xSub(${e.id},'${sfx}')" data-en="Turn on">فعّل</button></div>
+      ${xPrefsFields(sfx)}
+      <p class="x-note" data-en="One alert by email (plus a phone notification where available).">تنبيه واحد على إيميلك (+ إشعار الجوال إذا متاح).</p>
+      <p class="x-err" id="err-${sfx}"></p>
+    </div></div></div>
+    <div class="x-on"><span class="x-stamp">ON</span><div class="x-on-t"><b data-en="Alert is on">التنبيه شغّال</b><span data-en="We email you the moment seats return.">نرسل لك أول ما ترجع المقاعد.</span></div></div>`;
+  return `<div class="x-tk s-${st}" data-st="${st}">
+  <div class="x-main">${lead}
+    <div class="x-body">
+      <div class="x-status"><i></i><span data-en="${stEn}">${stAr}</span></div>
+      <h3 data-en="${escapeHtml(title)}">${escapeHtml(arTitle(title))}</h3>
+      ${(where || src) ? `<div class="x-where">${where}${src}</div>` : ''}
+      ${rank != null ? `<div class="x-heat x-h${heat}"><u><i></i><i></i><i></i></u><span data-en="${heatEn}">${heatAr}</span></div>` : ''}
+    </div>
+  </div>
+  <div class="x-perf"></div>
+  <div class="x-stub" id="stub-${sfx}">${stub}</div>
+</div>`;
 }
 
 // =============================================================================
@@ -804,6 +887,173 @@ footer{border-top:1px solid var(--border);padding:20px 32px;text-align:center;fo
 /* ─── MARKET PULSE (Why-now upgrade — "monitoring" copy when 0) ──── */
 .market-monitor{display:inline-flex;align-items:center;gap:7px;color:var(--lime);font-size:13px;font-weight:700;font-family:'IBM Plex Sans Arabic',sans-serif}
 .market-monitor::before{content:'';width:7px;height:7px;border-radius:50%;background:var(--lime);animation:pulse 1.6s infinite;flex-shrink:0}
+/* ════ MIX DESIGN LAYER — B board + A ticket (approved by Ali, 28 Nov 2026) ════
+   Same palette (dark + lime), flat surfaces, ticket rows with a perforated
+   stub. No purple, no glow, no fake numbers. Overrides the older look. */
+body{font-size:14px;line-height:1.6}
+body::before{display:none}
+nav{height:56px;padding:0 16px;background:rgba(8,10,14,.97);backdrop-filter:none;-webkit-backdrop-filter:none}
+.lbox{display:none}
+.lname{font-size:19px;font-weight:900;letter-spacing:.04em}
+.ltog{background:none;border:1px solid var(--border2);border-radius:6px;padding:0;gap:0;overflow:hidden}
+.lb{border-radius:0;padding:6px 10px;min-height:32px;font-family:var(--mono);font-size:11px;font-weight:600;color:var(--muted3)}
+.section{max-width:820px;padding:0 0 28px}
+.section-title{font-size:20px;font-weight:700;letter-spacing:0}
+.x-hero{max-width:820px;margin:0 auto;padding:20px 16px 18px;border-bottom:1px solid var(--border)}
+.x-hero h1{margin:0 0 6px;font-size:28px;line-height:1.3;font-weight:700;color:#f4f4f5;letter-spacing:0}
+body.en .x-hero h1{font-weight:800}
+.x-hero h1 em{font-style:normal;color:var(--lime)}
+.x-hero>p{margin:0 0 14px;color:var(--muted3);font-size:14px;line-height:1.6}
+.x-pick{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:0 0 12px}
+.x-pick button{min-height:60px;border:1px solid var(--border2);background:var(--bg2);border-radius:10px;color:var(--muted3);font:inherit;font-size:13px;font-weight:600;line-height:1.35;padding:8px 6px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;transition:border-color .15s,color .15s}
+.x-pick button svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.x-pick button[aria-selected=true]{border-color:var(--lime);color:#f4f4f5;background:rgba(163,230,53,.06)}
+.x-pick button[aria-selected=true] svg{color:var(--lime)}
+.x-pane:not(.x-on-pane){display:none !important}
+.x-cmd{display:flex;border:1px solid var(--border2);border-radius:10px;background:var(--bg2);overflow:hidden;transition:border-color .15s}
+.x-cmd:focus-within{border-color:rgba(163,230,53,.6)}
+.x-cmd input{flex:1;min-width:0;height:52px;border:0;background:none;padding:0 12px;font:inherit;font-size:16px;color:#f4f4f5;outline:none}
+.x-cmd input::placeholder{color:var(--muted2)}
+.x-cmd button{border:0;background:var(--lime);color:#000;font:inherit;font-weight:700;font-size:15px;padding:0 18px;white-space:nowrap}
+.x-cmd button:hover{background:var(--lime2)}
+.x-hint{font-size:13px;color:var(--muted3);margin:8px 0 0}
+.x-steps{display:grid;grid-template-columns:repeat(3,1fr);margin-top:16px;counter-reset:s}
+.x-steps div{position:relative;padding-top:20px;font-size:13px;font-weight:500;line-height:1.45;padding-inline-end:8px;color:#e4e4e7}
+.x-steps div::before{counter-increment:s;content:"0" counter(s);position:absolute;top:0;inset-inline-start:0;font-family:var(--mono);font-size:11px;color:var(--lime);font-weight:600}
+.x-steps div::after{content:"";position:absolute;top:8px;inset-inline-start:24px;inset-inline-end:6px;height:1px;background:var(--border2)}
+.section.x-pane{padding:0 16px 8px}
+.x-pane .add-form{margin:0;max-width:560px;border-radius:12px;padding:16px;border-color:var(--border2)}
+.x-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:16px 16px 8px}
+.x-bar h2{margin:0;font-size:18px;font-weight:700;color:#f4f4f5}
+.x-bar a,.x-bar button{font:inherit;font-size:13px;color:var(--lime);background:none;border:0;flex-shrink:0;min-height:36px;padding:0 4px}
+.x-sub{margin:-2px 16px 10px;color:var(--muted3);font-size:13.5px}
+.x-filters{display:flex;gap:6px;padding:0 16px 10px;overflow-x:auto;scrollbar-width:none}
+.x-filters::-webkit-scrollbar{display:none}
+.x-filters button{flex-shrink:0;height:36px;padding:0 12px;border-radius:8px;border:1px solid var(--border2);background:none;font:inherit;font-size:13px;font-weight:600;color:var(--muted3);display:inline-flex;align-items:center;gap:6px}
+.x-filters button i{width:7px;height:7px;border-radius:50%}
+.x-filters button.on{color:#f4f4f5;border-color:#f4f4f5}
+.i-open{background:var(--lime)}.i-maybe{background:#eab308}.i-sold{background:var(--red)}
+.x-board{padding:0 12px;display:grid;gap:10px}
+.x-tk{position:relative;background:var(--bg2);border:1px solid var(--border2);border-radius:12px;overflow:hidden;animation:xrow .4s both cubic-bezier(.2,.7,.2,1)}
+@keyframes xrow{from{opacity:0;transform:translateY(10px)}}
+.x-tk.hide{display:none}
+.x-tk::before{content:"";position:absolute;inset-block:0;inset-inline-start:0;width:3px;background:var(--c)}
+.x-tk.s-open{--c:var(--lime)}.x-tk.s-maybe{--c:#eab308}.x-tk.s-sold{--c:var(--red)}
+.x-main{display:grid;grid-template-columns:54px 1fr;gap:12px;padding:12px 14px;padding-inline-start:16px;align-items:start}
+.x-date{text-align:center;border:1px solid var(--border2);border-radius:8px;padding:5px 0 4px;background:var(--bg);color:#f4f4f5}
+.x-date b{display:block;font-family:var(--mono);font-size:20px;font-weight:600;line-height:1.1}
+.x-date span{display:block;font-size:11px;color:var(--muted3);line-height:1.4}
+.x-date em{display:block;font-style:normal;font-family:var(--mono);font-size:10.5px;color:var(--muted3);border-top:1px solid var(--border);margin-top:3px;padding-top:2px}
+.x-date-i{display:grid;place-items:center;height:48px;color:var(--muted3)}
+.x-lead{display:grid;gap:5px;align-content:start}
+.x-rk{font-family:var(--mono);font-style:normal;font-size:11px;font-weight:600;color:var(--lime);text-align:center;letter-spacing:.08em}
+.x-body{min-width:0}
+.x-status{display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:700;color:var(--c,var(--muted3))}
+.x-status i{width:7px;height:7px;border-radius:50%;background:var(--c,var(--muted3));flex-shrink:0}
+.s-open .x-status i{animation:xblink 1.6s steps(2) infinite}
+@keyframes xblink{50%{opacity:.25}}
+.x-body h3{margin:0;font-size:17px;font-weight:700;line-height:1.35;color:#f4f4f5;overflow-wrap:anywhere}
+.x-where{font-size:13px;color:var(--muted3);display:flex;align-items:center;gap:5px;margin-top:1px}
+.x-where small{font-family:var(--mono);font-size:11px;color:var(--muted2);margin-inline-start:auto;direction:ltr}
+.x-heat{display:inline-flex;align-items:center;gap:7px;margin-top:7px;font-size:12px;font-weight:600;color:#f4f4f5;border:1px solid var(--border2);border-radius:6px;padding:2px 8px}
+.x-heat u{display:inline-flex;gap:2px;align-items:flex-end;height:11px;text-decoration:none;direction:ltr}
+.x-heat u i{width:3px;background:var(--border2);border-radius:1px}
+.x-heat u i:nth-child(1){height:5px}.x-heat u i:nth-child(2){height:8px}.x-heat u i:nth-child(3){height:11px}
+.x-h1 u i:nth-child(1),.x-h2 u i:nth-child(-n+2),.x-h3 u i{background:var(--lime)}
+.x-perf{position:relative;height:0;border-top:2px dashed var(--border2);margin:0 14px}
+.x-perf::before,.x-perf::after{content:"";position:absolute;top:-10px;width:18px;height:18px;border-radius:50%;background:var(--bg);border:1px solid var(--border2)}
+.x-perf::before{inset-inline-start:-24px}.x-perf::after{inset-inline-end:-24px}
+.x-stub{position:relative;padding:10px 14px 12px;transition:background .4s}
+.x-act{min-height:44px;padding:4px 10px;width:100%;border-radius:8px;border:0;background:var(--lime);color:#000 !important;font:inherit;font-weight:700;font-size:15px;display:flex;align-items:center;justify-content:center;gap:8px;text-align:center}
+.x-act:hover{background:var(--lime2)}
+.x-act svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.x-act.out{background:none;color:var(--lime) !important;border:1.5px solid var(--lime)}
+.x-drawer{display:grid;grid-template-rows:0fr;transition:grid-template-rows .3s cubic-bezier(.3,.8,.3,1)}
+.x-drawer>div{overflow:hidden;min-height:0}
+.x-exp .x-drawer{grid-template-rows:1fr}
+.x-exp>.x-act,.x-armed>.x-act,.x-armed>.x-drawer{display:none}
+.x-lbl{display:block;font-size:13px;color:var(--muted3);margin:8px 0 6px}
+.x-mail{display:flex;gap:8px}
+.x-in{width:100%;min-width:0;height:46px;border:1px solid var(--border2);border-radius:8px;background:rgba(255,255,255,.04);padding:0 12px;font:inherit;font-size:16px;color:#f4f4f5;outline:none}
+.x-in:focus{border-color:rgba(163,230,53,.6)}
+select.x-in{appearance:auto;color-scheme:dark;background:var(--bg)}
+.x-mail .x-in{flex:1}
+.x-mail button{height:46px;padding:0 16px;border:0;border-radius:8px;background:var(--lime);color:#000;font:inherit;font-weight:700;font-size:14px;flex-shrink:0}
+.x-prefs{display:grid;gap:0}
+.x-note{font-size:12.5px;color:var(--muted3);margin:8px 0 0}
+.x-err{display:none;color:#f87171;font-size:13px;margin:6px 0 0}
+.x-err.on{display:block}
+.x-on{display:none;align-items:center;gap:12px;min-height:44px}
+.x-armed .x-on{display:flex}
+.x-tk.is-armed{border-color:rgba(163,230,53,.45)}
+.x-stub.x-armed{background:rgba(163,230,53,.07)}
+.x-stamp{flex-shrink:0;font-family:var(--mono);font-size:11px;font-weight:600;letter-spacing:.1em;color:var(--lime);border:1.5px solid var(--lime);border-radius:6px;padding:4px 8px;direction:ltr;transform:rotate(-6deg);line-height:1.4}
+.x-armed .x-stamp{animation:xstamp .5s cubic-bezier(.2,1.5,.4,1) both}
+@keyframes xstamp{0%{transform:rotate(-14deg) scale(2.4);opacity:0}60%{opacity:1}100%{transform:rotate(-6deg) scale(1);opacity:1}}
+.x-on-t{min-width:0;font-size:13px;color:var(--muted3);line-height:1.5}
+.x-on-t b{display:block;color:#f4f4f5;font-size:14px;font-weight:600}
+.x-legend{margin:14px 16px 0;border:1px solid var(--border);border-radius:10px;padding:10px 12px;display:grid;gap:6px}
+.x-legend div{display:flex;gap:8px;align-items:baseline;font-size:13px;color:var(--muted3)}
+.x-legend i{width:7px;height:7px;border-radius:50%;flex-shrink:0}
+.x-legend b{color:#f4f4f5;font-weight:600;flex-shrink:0}
+.x-empty{margin:0 12px;border:1.5px dashed var(--border2);border-radius:12px;padding:26px 18px 18px;text-align:center}
+.x-empty .x-stamp{display:inline-block;color:var(--muted2);border-color:var(--muted2);margin-bottom:14px}
+.x-empty>b{display:block;font-size:17px;font-weight:700;color:#f4f4f5}
+.x-empty p{margin:4px auto 16px;color:var(--muted3);font-size:13.5px;max-width:320px}
+.x-empty .x-act+.x-act{margin-top:8px}
+.x-tl{padding:0 12px;display:grid;gap:8px}
+.x-day{margin:6px 4px 0;font-size:12px;font-weight:600;color:var(--muted2)}
+.x-al{position:relative;background:var(--bg2);border:1px solid var(--border2);border-radius:12px;overflow:hidden;display:grid;grid-template-columns:54px 1fr;gap:12px;padding:12px 14px;padding-inline-start:16px;align-items:center;--c:var(--muted2)}
+.x-al::before{content:"";position:absolute;inset-block:0;inset-inline-start:0;width:3px;background:var(--c)}
+.x-al.a-seat{--c:var(--lime)}.x-al.a-sale{--c:#eab308}
+.x-al .x-date b{font-size:14px;line-height:1.8}
+.x-al-m{font-size:14px;color:#f4f4f5;line-height:1.5;overflow-wrap:anywhere}
+.x-card{margin:14px 16px 0;border:1px solid var(--border2);border-radius:12px;background:var(--bg2);padding:12px 14px}
+.x-card-h{font-size:12px;font-weight:600;color:var(--muted2);margin-bottom:4px}
+.x-card p{margin:0;font-size:13.5px;color:#e4e4e7;line-height:1.6}
+.x-who{margin:0 16px 10px;display:flex;align-items:center;gap:4px 8px;flex-wrap:wrap;font-size:13px;color:var(--muted3)}
+.x-who bdi{font-family:var(--mono);font-size:12.5px;color:#f4f4f5}
+.x-who button{margin-inline-start:auto;background:none;border:0;color:var(--lime);font:inherit;font-size:13px;min-height:36px;padding:0 4px}
+.x-w-acts{display:grid;grid-template-columns:1fr auto;gap:8px}
+.x-ghost{height:44px;padding:0 14px;border-radius:8px;border:1px solid var(--border2);background:none;font:inherit;font-size:14px;font-weight:600;color:var(--muted3);display:inline-flex;align-items:center;justify-content:center;gap:6px}
+.x-ghost.red{color:#f87171;border-color:rgba(239,68,68,.45)}
+.x-prefline{font-size:12.5px;color:var(--lime);margin-top:4px}
+.acc-block{border-radius:12px;border-color:var(--border2);padding:14px;margin:14px 16px 0;max-width:none}
+[data-tab=account] .acc-block,[data-tab=account] .per-seg,[data-tab=account] .pricing-grid{max-width:608px;margin-left:auto;margin-right:auto}
+.tcards-head{padding:16px 16px 8px;margin:0}
+.tcards-h-title{font-size:18px;font-weight:700}
+.afeed-empty{margin:0 12px;border:1.5px dashed var(--border2);border-radius:12px}
+#faq details{border-radius:12px !important;border-color:var(--border2) !important}
+#faq{padding:24px 16px 28px}
+@media(min-width:820px){
+  .x-hero{padding:32px 24px 24px}
+  .x-hero h1{font-size:36px}
+  .x-cmd,.x-hint,.x-pick{max-width:560px}
+  .section.x-pane{padding:0 24px 8px}
+  .x-bar,.x-filters{padding-inline:24px}
+  .x-sub,.x-who,.x-legend,.x-card{margin-inline:24px}
+  .x-board,.x-tl{padding:0 24px}
+  .x-empty{margin:0 24px}
+  .x-tk{display:grid;grid-template-columns:1fr auto 280px}
+  .x-main{padding-block:16px;align-items:center}
+  .x-perf{height:auto;width:0;margin:14px 0;border-top:0;border-inline-start:2px dashed var(--border2)}
+  .x-perf::before,.x-perf::after{inset-inline:auto;inset-inline-start:-10px}
+  .x-perf::before{top:-24px}.x-perf::after{top:auto;bottom:-24px}
+  .x-stub{display:flex;flex-direction:column;justify-content:center;padding:12px 16px}
+  .x-mail{flex-wrap:wrap}.x-mail button{flex:1}
+  .acc-block{margin-inline:24px}
+}
+@media(prefers-reduced-motion:reduce){.x-tk,.x-stamp,.x-status i{animation:none !important}}
+.x-gone{display:none !important}
+.x-tk.watch-row{display:block;padding:0;gap:0;border:1px solid rgba(163,230,53,.45);border-radius:12px}
+.x-tk.watch-row+.x-tk.watch-row{margin-top:0}
+#watch-list .x-board{padding:0 16px}
+@media(min-width:820px){.x-tk.watch-row{display:grid}#watch-list .x-board{padding:0 24px}}
+.x-hero h1 span,.x-hero h1 em{display:inline}
+.section[data-tab=account]{padding:0 16px 28px}
+[data-tab=account] .acc-block{margin:14px auto 0}
+.pricing-card,.pricing-lifetime{background:var(--bg2) !important;border:1px solid var(--border2) !important;border-radius:12px !important;box-shadow:none !important}
+.pricing-lifetime{border-color:rgba(163,230,53,.45) !important}
 </style>
 ${POSTHOG_TAG}</head>
 <body class="ar">
@@ -851,78 +1101,25 @@ ${POSTHOG_TAG}</head>
   </div>
 </nav>
 
-<div class="quick-hero active-tab" data-tab="home">
-  <div class="qh-inner">
-    <div class="qh-label" id="qhl">🔔 ألصق رابط الحدث — ننبّهك إذا رجعت المقاعد</div>
-    <div class="qh-row">
-      <input class="qh-input" id="qh-url" type="url" placeholder="ألصق رابط الحدث هنا" autocomplete="off"/>
-      <button class="qh-btn" id="qh-btn" onclick="quickAdd()">نبّهني أول ما ترجع مقاعد ←</button>
-    </div>
-    <div class="qh-hint" id="qh-hint">انسخ الرابط من صفحة المباراة في webook أو تكت ماستر</div>
+<section class="x-hero active-tab" data-tab="home">
+  <h1><span id="hm">لا تفوّت التذكرة</span> <em id="ha">إذا رجعت.</em></h1>
+  <p data-en="Tell us the event and we alert you if seats return. You book it yourself from the official site.">قل لنا الحدث، ونبّهك إذا رجعت المقاعد — وتحجز بنفسك من المصدر الرسمي.</p>
+  <div class="x-pick" role="tablist" aria-label="طريقة البدء">
+    <button type="button" role="tab" aria-selected="true" id="pk-link" onclick="xPick('link')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg><span data-en="I have a Webook / Ticketmaster link">عندي رابط ويبوك أو تكت ماستر</span></button>
+    <button type="button" role="tab" aria-selected="false" id="pk-queue" onclick="xPick('queue')"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span data-en="I'm already in the queue">أنا داخل الكيو</span></button>
+    <button type="button" role="tab" aria-selected="false" id="pk-none" onclick="xPick('none')"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg><span data-en="I have no link">ما عندي رابط</span></button>
   </div>
-</div>
-
-${tickerMessages(feed).length >= 2 ? `<div class="ticker-wrap active-tab" data-tab="home">
-  <div class="ticker" id="ticker" style="animation:none">
-    ${tickerMessages(feed).map((m: string) => {
-      const f = feed.find((x: any) => (x.message || '').trim() === m) || {};
-      return `<div class="ticker-item ${f.type === 'alert_sent' ? 'alert' : f.type === 'status_change' ? 'hot' : ''}">${escapeHtml(m)}</div>`;
-    }).join('')}
-  </div>
-</div>` : ''}
-
-<section class="hero active-tab" data-tab="home">
-  <div class="hero-left">
-    <div class="eyebrow-pill"><div class="pulse-dot"></div><span id="ep">Saudi seat market · Live</span></div>
-    <h1><span id="hm">لا تفوّت التذكرة</span><em id="ha">إذا رجعت.</em></h1>
-    <p class="hero-sub" id="hs">SeatX يتابع الحدث وينبهك إذا ظهرت فرصة: مقاعد رجعت، ضغط ارتفع، أو حركة جديدة على نفس الحدث.</p>
-    <div class="hero-btns">
-      <button class="gbtn" id="hb1" onclick="goToSection('add')">ابدأ المتابعة</button>
-      <button class="obtn" id="hb2" onclick="goToSection('queue-mode')">أنا داخل كيو</button>
+  <div class="x-pane x-on-pane" data-pane="link">
+    <div class="x-cmd">
+      <input id="qh-url" type="url" placeholder="ألصق رابط الحدث هنا" autocomplete="off"/>
+      <button type="button" id="qh-btn" onclick="quickAdd()">نبّهني</button>
     </div>
-    <div class="stats-row">
-      <div class="stat-block">
-        <div class="stat-label" id="sl1">Watching now</div>
-        <div class="stat-val" id="sv1">${watchersDistinct ?? events.reduce((a: number, e: any) => a + (e.watchers_count || 0), 0)}<span>live</span></div>
-      </div>
-      <div class="stat-block">
-        <div class="stat-label" id="sl2">Check speed</div>
-        <div class="stat-val">15<span>sec</span></div>
-      </div>
-      <div class="stat-block">
-        <div class="stat-label" id="sl3">Events live</div>
-        <div class="stat-val" id="sv3">${countDistinctEvents(events)}<span>now</span></div>
-      </div>
-    </div>
-  </div>
-  <div class="market-panel">
-    <div class="mp-header">
-      <div>
-        <div class="mp-title" id="mpt">فرص الحدث</div>
-        <div class="mp-sub" id="mps">آخر حركة قبل ثوانٍ</div>
-      </div>
-      <div class="live-badge"><div class="live-dot"></div>LIVE</div>
-    </div>
-    <div class="demand-bar-wrap">
-      <div class="demand-bar-label"><span id="dbl">Market demand</span><span id="dbv">${events.length > 0 ? Math.round(events.reduce((a: number, e: any) => a + (e.demand_score || 0), 0) / events.length) : 0}/100</span></div>
-      <div class="demand-bar-track"><div class="demand-bar-fill" id="dbf" style="width:${events.length > 0 ? Math.round(events.reduce((a: number, e: any) => a + (e.demand_score || 0), 0) / events.length) : 0}%;background:${events.length > 0 && events.reduce((a: number, e: any) => a + (e.demand_score || 0), 0) / events.length > 60 ? '#ef4444' : '#a3e635'}"></div></div>
-    </div>
-    <div class="mp-feed" id="mpfeed">
-      ${feed.slice(0, 4).map((f: any) => `<div class="feed-item ${f.type === 'alert_sent' ? 'alert' : f.type === 'status_change' ? 'hot' : ''}">${escapeHtml(f.message || '')}</div>`).join('') || '<div class="feed-item">Monitoring started...</div>'}
-    </div>
-    ${events[0] ? `
-    <div class="mp-hot">
-      <div class="mp-hot-label" id="mhl">🔥 Hottest right now</div>
-      <div class="mp-hot-title">${escapeHtml(events[0].title)}</div>
-      <div class="mp-hot-meta">
-        <span>${events[0].watchers_count || 0} watching</span>
-        <span style="color:${getDemandColor(events[0].demand_band || 'low')};font-weight:700">${getDemandLabel(events[0].demand_band || 'low', 'en')}</span>
-      </div>
-    </div>` : ''}
+    <p class="x-hint" id="qh-hint">انسخ الرابط من صفحة المباراة في webook أو تكت ماستر</p>
+    <div class="x-steps"><div data-en="Pick the event">تختار الحدث</div><div data-en="We watch the official sources">نراقب المصادر الرسمية</div><div data-en="The alert reaches you and you book yourself">يوصلك التنبيه وتحجز بنفسك</div></div>
   </div>
 </section>
 
-<div class="section active-tab" id="add" data-tab="home">
+<div class="section active-tab x-gone" id="add" data-tab="home">
   <div class="add-form">
     <div class="form-title" id="ft1">عندي رابط الحدث</div>
     <div class="form-sub" id="ft2">ألصق رابط ويبوك أو تيكت ماستر، وSeatX ينبّهك إذا رجعت المقاعد.</div>
@@ -939,7 +1136,7 @@ ${tickerMessages(feed).length >= 2 ? `<div class="ticker-wrap active-tab" data-t
      User tells us the event; we find/monitor tickets and alert them. We do
      NOT say "we search for a link" — the outcome framing is: tell us the
      event, we bring the alert. -->
-<div class="section active-tab" id="request-event" data-tab="home">
+<div class="section active-tab x-pane" id="request-event" data-tab="home" data-pane="none">
   <div class="add-form" style="max-width:560px">
     <div class="form-title" id="rq-title">ما عندك رابط؟ قل لنا الحدث</div>
     <div class="form-sub" id="rq-sub">اكتب اسم الحدث اللي تبيه، وSeatX يوصّلك تنبيه لما تتوفر تذاكره — بدون ما تدوّر بنفسك.</div>
@@ -959,7 +1156,7 @@ ${tickerMessages(feed).length >= 2 ? `<div class="ticker-wrap active-tab" data-t
      IMPORTANT: copy makes no promise of jumping the queue, buying for
      them, or guaranteeing tickets. We only watch for a SECOND opportunity
      on the same event (different link, new drop, different package). -->
-<div class="section active-tab" id="queue-mode" data-tab="home">
+<div class="section active-tab x-pane" id="queue-mode" data-tab="home" data-pane="queue">
   <div class="add-form" style="max-width:560px">
     <div class="form-title" id="qm-title">داخل كيو ورقمك بعيد؟</div>
     <div class="form-sub" id="qm-sub">SeatX ما يقدر يقدّمك في الطابور. لكن نقدر نبحث لك عن فرصة ثانية لنفس الحدث: رابط رسمي آخر، دفعة جديدة، باقة مختلفة، أو تغير مهم في التوفر.</div>
@@ -1002,12 +1199,28 @@ ${tickerMessages(feed).length >= 2 ? `<div class="ticker-wrap active-tab" data-t
   </div>
 </div>
 
+<!-- ════ BOARD (mix design) — real events only, ticket rows ════ -->
+<div class="section active-tab" id="board" data-tab="home">
+  <div class="x-bar"><h2 data-en="Events where seats may come back">فعاليات ممكن ترجع فيها فرص</h2><button type="button" onclick="switchTab('watching')" data-en="My watchlist →">مراقباتي ←</button></div>
+  ${events.length === 0 ? `<div class="x-empty"><span class="x-stamp">EMPTY</span><b data-en="No events on the board yet">ما فيه فعاليات على اللوحة الحين</b><p data-en="Paste the first event link and it shows here with its status.">ألصق رابط أول حدث، ويظهر هنا بحالته.</p><button type="button" class="x-act" onclick="goHomeAndAddEvent()" data-en="Add an event">أضف حدث</button></div>` : `
+  <div class="x-filters" id="x-filters" role="group">
+    <button type="button" class="on" onclick="xFilter('all',this)" data-en="All">الكل</button>
+    <button type="button" onclick="xFilter('open',this)"><i class="i-open"></i><span data-en="Available">متاح</span></button>
+    <button type="button" onclick="xFilter('maybe',this)"><i class="i-maybe"></i><span data-en="Might return">ممكن ترجع</span></button>
+    <button type="button" onclick="xFilter('sold',this)"><i class="i-sold"></i><span data-en="Sold out">نفدت</span></button>
+  </div>
+  <div class="x-board" id="x-board">${events.map((e: any) => renderTicketRow(e, 'b')).join('')}</div>
+  <div class="x-legend">
+    <div><i class="i-open"></i><b data-en="Available">متاح</b><span data-en="Seats are on the official site now. Go book.">المقاعد موجودة الآن في المصدر الرسمي. روح احجز.</span></div>
+    <div><i class="i-maybe"></i><b data-en="Might return">ممكن ترجع</b><span data-en="The page changed in a way we watch. Not confirmed.">الصفحة تغيّرت بشكل نراقبه. غير مؤكّد.</span></div>
+    <div><i class="i-sold"></i><b data-en="Sold out">نفدت</b><span data-en="We keep watching and alert you if seats return.">نراقب وننبّهك إذا رجعت مقاعد.</span></div>
+  </div>`}
+</div>
+
 <!-- ════ TRENDING TAB — Bloomberg-style compact cards ═══════════════ -->
 <div class="section" id="trending" data-tab="trending">
-  <div class="tcards-head">
-    <div class="tcards-h-title" id="trnd-t">فعاليات ممكن ترجع فيها فرص</div>
-    <a class="tcards-h-sub" href="#" onclick="event.preventDefault();switchTab('watching')" id="trnd-link">مراقباتي ←</a>
-  </div>
+  <div class="x-bar"><h2 id="trnd-t">فعاليات ممكن ترجع فيها فرص</h2><button type="button" onclick="switchTab('watching')" data-en="My watchlist →">مراقباتي ←</button></div>
+  <p class="x-sub" data-en="Ranked by relative demand. We never show made-up numbers.">مرتّبة حسب الطلب النسبي. ما نعرض أرقام مخترعة.</p>
   <div class="tcards-list" id="tcards-list">
     ${events.length === 0 ? `
     <div class="afeed-empty" id="trnd-empty">
@@ -1018,11 +1231,11 @@ ${tickerMessages(feed).length >= 2 ? `<div class="ticker-wrap active-tab" data-t
         <button class="gbtn" style="padding:12px 16px;font-size:14px;border-radius:10px;width:100%" onclick="goHomeAndAddEvent()" id="trnd-empty-cta">أضف حدث للمتابعة</button>
         <button class="obtn" style="padding:11px 16px;font-size:13.5px;border-radius:10px;width:100%" onclick="goHomeAndQueueMode()" id="trnd-empty-cta2">أنا داخل كيو</button>
       </div>
-    </div>` : events.map((e: any) => renderTrendingCard(e)).join('')}
+    </div>` : `<div class="x-board">${events.map((e: any, i: number) => renderTicketRow(e, 't', i + 1)).join('')}</div>`}
   </div>
 </div>
 
-<div class="section active-tab" id="why-now" data-tab="home">
+<div class="section active-tab x-gone" id="why-now" data-tab="home">
   <div style="text-align:center;margin-bottom:26px">
     <div class="why-pulse" id="why-pulse-label">السوق المباشر</div>
     <div class="section-title" id="why-title">السوق يتحرك الآن</div>
@@ -1073,7 +1286,7 @@ ${fanxOn ? `
 <div class="section" data-tab="account">
   <div style="text-align:center;margin-bottom:22px">
     <div class="section-title" id="acc-title">حسابي</div>
-    <p style="font-size:13px;color:var(--muted2);margin-top:6px" id="acc-subtitle">إعداداتك في السوق</p>
+    <p style="font-size:13px;color:var(--muted2);margin-top:6px" id="acc-subtitle">خطتك وتنبيهاتك ولغتك</p>
   </div>
 
   <!-- Plan status — filled live by renderAccountStatus() from GET /api/account.
@@ -1092,10 +1305,10 @@ ${fanxOn ? `
   </div>
 
   <!-- Referral — filled live by renderAccountStatus() -->
-  <div class="acc-block" id="acc-ref-block" style="display:none">
+  <div class="acc-block" id="acc-ref-block">
     <div class="acc-h" id="acc-ref-h">دعواتي</div>
     <div class="acc-sub" id="acc-ref-sub">صاحبين = <strong style="color:var(--lime)">أسبوع Pro</strong>، وكل صاحب زيادة = 3 أيام. الصاحب يُحسب لما يسجّل من رابطك ويفعّل أول مراقبة.</div>
-    <div id="acc-ref-body"></div>
+    <div id="acc-ref-body"><div class="x-mail" style="margin-top:10px"><input class="x-in" type="email" id="ref-email" placeholder="your@email.com" autocomplete="email"/><button type="button" onclick="xRefShow()" data-en="Get my link">رابط دعوتي</button></div></div>
   </div>
 
   <!-- Notification status (push permission + saved email indicator) -->
@@ -1122,9 +1335,9 @@ ${fanxOn ? `
 
   <!-- Pricing -->
   <div style="margin:30px 0 24px;text-align:center">
-    <div class="section-eyebrow" id="prc-eye" style="margin-bottom:10px">💎 الوصول للسوق</div>
+    <div class="section-eyebrow" id="prc-eye" style="margin-bottom:10px">الأسعار</div>
     <div class="section-title" style="margin-bottom:10px" id="prc-h1">السرعة تحدّد من يمسك ومن يفوّته</div>
-    <p style="font-size:14px;color:var(--muted2);line-height:1.75;max-width:520px;margin:0 auto" id="prc-sub">ما نبيع features أو حدود تقنية. نبيع <strong style='color:#fff'>الأولوية</strong> و<strong style='color:#fff'>السرعة</strong> و<strong style='color:#fff'>الوصول للسوق المباشر</strong>.</p>
+    <p style="font-size:14px;color:var(--muted2);line-height:1.75;max-width:520px;margin:0 auto" id="prc-sub">ما نبيع features أو حدود تقنية. نبيع <strong style='color:#fff'>الأولوية</strong> و<strong style='color:#fff'>السرعة</strong> .</p>
   </div>
   <div class="per-seg" role="group" aria-label="billing period">
     <button type="button" id="per-y" class="on" aria-pressed="true" onclick="setProPer('year')">سنوي · وفّر 17%</button>
@@ -1140,7 +1353,7 @@ ${fanxOn ? `
       <div class="pc-features">
         <div class="pc-f" id="pc-pro-f1">تنبيهات لحظية لما المقاعد ترجع</div>
         <div class="pc-f" id="pc-pro-f2">أولوية فحص أعلى من المجاني</div>
-        <div class="pc-f" id="pc-pro-f3">وصول كامل لذكاء السوق</div>
+        <div class="pc-f" id="pc-pro-f3">تابع أكثر من فعالية بنفس الوقت</div>
       </div>
       <button class="pc-btn" id="pc-pro-btn" onclick="openUpgradeModal('pro')">احجز Pro السنوي — $90</button>
     </div>
@@ -1164,9 +1377,7 @@ ${fanxOn ? `
 
 <!-- ════ WATCHING TAB — user's tracked events ══════════════════════ -->
 <div class="section" data-tab="watching">
-  <div class="tcards-head">
-    <div class="tcards-h-title" style="gap:8px" id="watch-title">مراقباتي</div>
-  </div>
+  <div class="x-bar"><h2 id="watch-title">مراقباتي</h2></div>
   <div id="watch-content">
     <div class="acc-block">
       <div class="acc-h" id="watch-h">شوف فعالياتك</div>
@@ -1182,11 +1393,9 @@ ${fanxOn ? `
 
 <!-- ════ ALERTS TAB — real DB activity feed ════════════════════════ -->
 <div class="section" data-tab="alerts">
-  <div class="tcards-head">
-    <div class="tcards-h-title" style="gap:8px" id="alerts-title">التنبيهات</div>
-    <button class="tcards-h-sub" onclick="loadAlertsFeed()" style="cursor:pointer;font-family:inherit" id="alerts-refresh">تحديث</button>
-  </div>
-  <div class="afeed-list" id="alerts-list">
+  <div class="x-bar"><h2 id="alerts-title">التنبيهات</h2><button type="button" onclick="loadAlertsFeed();loadReturnInsight()" id="alerts-refresh">تحديث</button></div>
+  <div class="x-card" id="x-insight" style="display:none"><div class="x-card-h" data-en="When do tickets usually return?">متى ترجع التذاكر عادة؟</div><p></p></div>
+  <div class="x-tl" id="alerts-list" style="margin-top:10px">
     ${feed.length === 0 ? `
     <div class="afeed-empty">
       <div style="font-size:36px;opacity:.35;margin-bottom:10px">🔔</div>
@@ -1194,12 +1403,13 @@ ${fanxOn ? `
       <div style="margin-bottom:18px;max-width:380px;margin-left:auto;margin-right:auto">إذا رجعت مقاعد أو ظهرت فرصة على حدث تتابعه، بنعرض التنبيه هنا.</div>
       <button class="gbtn" style="padding:12px 18px;font-size:14px;border-radius:10px;max-width:260px" onclick="goHomeAndAddEvent()">أضف حدث للمتابعة</button>
     </div>` : feed.slice(0, 30).map((f: any) => {
-      const cls = f.type === 'alert_sent' ? 'afeed-item afeed-alert'
-                : f.type === 'status_change' ? 'afeed-item afeed-hot'
-                : 'afeed-item';
+      const cls = f.type === 'alert_sent' ? 'x-al a-seat'
+                : f.type === 'status_change' ? 'x-al a-sale'
+                : 'x-al';
       const t = new Date(f.createdAt);
-      const time = `${String(t.getHours()).padStart(2,'0')}:${String(t.getMinutes()).padStart(2,'0')}`;
-      return `<div class="${cls}"><div class="afeed-msg">${escapeHtml(f.message || '')}</div><div class="afeed-time">${time}</div></div>`;
+      const rh = (t.getUTCHours() + 3) % 24;
+      const time = `${String(rh).padStart(2,'0')}:${String(t.getUTCMinutes()).padStart(2,'0')}`;
+      return `<div class="${cls}"><div class="x-date"><b>${time}</b></div><div class="x-al-m">${escapeHtml(f.message || '')}</div></div>`;
     }).join('')}
   </div>
 </div>
@@ -1280,7 +1490,7 @@ const T = {
   en: {
     navMyAlerts: 'Account', navStart: 'Start watching',
     qhLabel: '🔔 Paste a ticket link — we alert you if seats return',
-    qhBtn: 'Notify me if seats return →',
+    qhBtn: 'Alert me',
     qhHint: 'Copy the link from the match page on webook or Ticketmaster',
     qhOr: 'or ', qhDemo: 'try a demo event',
     qhPlaceholder: 'Paste ticket link here...',
@@ -1304,13 +1514,13 @@ const T = {
     whySub: 'Every second, an event shifts. Faster catches. Slower misses.',
     whyL1: 'Events in the market', whyL2: 'Active watchers', whyL3: 'Moves in the last 24h',
     // Pricing — sells priority/speed/access, not features or limits
-    prcEye: '💎 Market access', prcH1: 'Speed decides who catches and who misses',
-    prcSub: "We don't sell features or limits. We sell <strong style='color:#fff'>priority</strong>, <strong style='color:#fff'>speed</strong>, and <strong style='color:#fff'>live market access</strong>.",
+    prcEye: 'Pricing', prcH1: 'Speed decides who catches and who misses',
+    prcSub: "We don't sell tickets or skip queues. We sell <strong style='color:#fff'>priority</strong> and <strong style='color:#fff'>speed</strong> of the alert.",
     pcProName: 'Priority', pcProPeriod: 'per month · founder price',
     pcProTag: 'Fastest alerts. Priority monitoring.',
     pcProF1: 'Live alerts the second seats return',
     pcProF2: 'Priority monitoring (faster than free)',
-    pcProF3: 'Full market intelligence access',
+    pcProF3: 'Watch more than one event at a time',
     pcProBtn: 'Lock $9/mo for life',
     pcLifeBadge: '💎 Founding Users · Early only',
     pcLifeName: 'Lifetime access', pcLifePeriod: 'one-time',
@@ -1350,7 +1560,7 @@ const T = {
     alertsTitle: 'Alerts', alertsRefresh: 'Refresh',
     alertsEmptyTitle: 'No alerts yet', alertsEmptyBody: "If seats return or an opportunity appears on an event you're watching, the alert shows here.",
     // Account tab
-    accTitle: 'My account', accSubtitle: 'Your settings',
+    accTitle: 'My account', accSubtitle: 'Your plan, alerts and language',
     accPlanH: 'Current plan', accPlanName: 'Free', accPlanLimit: '1 active event maximum',
     accUpgradeBtn: 'Upgrade',
     accNotifH: 'Alerts',
@@ -1414,7 +1624,7 @@ const T = {
   ar: {
     navMyAlerts: 'حسابي', navStart: 'ابدأ المتابعة',
     qhLabel: '🔔 ألصق رابط الحدث — ننبّهك إذا رجعت المقاعد',
-    qhBtn: 'نبّهني أول ما ترجع مقاعد ←',
+    qhBtn: 'نبّهني',
     qhHint: 'انسخ الرابط من صفحة المباراة في webook أو تكت ماستر',
     qhOr: 'أو ', qhDemo: 'جرّب بدون رابط',
     qhPlaceholder: 'الصق رابط التذاكر هنا...',
@@ -1438,13 +1648,13 @@ const T = {
     whySub: 'كل ثانية، فعالية تتغيّر. الأسرع يمسك. المتأخر يفوّته.',
     whyL1: 'فعالية في السوق', whyL2: 'متابع نشط', whyL3: 'تحرّك في آخر ٢٤ ساعة',
     // Pricing — السرعة والأولوية، ليس features أو حدود
-    prcEye: '💎 الوصول للسوق', prcH1: 'السرعة تحدّد من يمسك ومن يفوّته',
-    prcSub: 'ما نبيع features أو حدود تقنية. نبيع <strong style="color:#fff">الأولوية</strong> و<strong style="color:#fff">السرعة</strong> و<strong style="color:#fff">الوصول للسوق المباشر</strong>.',
+    prcEye: 'الأسعار', prcH1: 'السرعة تحدّد من يمسك ومن يفوّته',
+    prcSub: 'ما نبيع تذاكر ولا نتجاوز الكيو. نبيع <strong style="color:#fff">الأولوية</strong> و<strong style="color:#fff">السرعة</strong> في التنبيه.',
     pcProName: 'الأولوية', pcProPeriod: 'شهرياً · سعر المؤسسين للأوائل',
     pcProTag: 'أسرع تنبيهات. أولوية فحص.',
     pcProF1: 'تنبيهات لحظية لما المقاعد ترجع',
     pcProF2: 'أولوية فحص أعلى من المجاني',
-    pcProF3: 'وصول كامل لذكاء السوق',
+    pcProF3: 'تابع أكثر من فعالية بنفس الوقت',
     pcProBtn: 'اقفل ٩$ شهريًا مدى الحياة',
     pcLifeBadge: '💎 المؤسسون · للأوائل',
     pcLifeName: 'وصول مدى الحياة', pcLifePeriod: 'دفعة واحدة',
@@ -1484,7 +1694,7 @@ const T = {
     alertsTitle: 'التنبيهات', alertsRefresh: 'تحديث',
     alertsEmptyTitle: 'ما فيه تنبيهات حتى الآن', alertsEmptyBody: 'إذا رجعت مقاعد أو ظهرت فرصة على حدث تتابعه، بنعرض التنبيه هنا.',
     // Account tab
-    accTitle: 'حسابي', accSubtitle: 'إعداداتك في السوق',
+    accTitle: 'حسابي', accSubtitle: 'خطتك وتنبيهاتك ولغتك',
     accPlanH: 'خطتك الحالية', accPlanName: 'مجاني', accPlanLimit: 'فعالية واحدة نشطة كحد أقصى',
     accUpgradeBtn: 'الترقية',
     accNotifH: 'التنبيهات',
@@ -1657,6 +1867,7 @@ function setLang(l) {
   s('trnd-empty-title', t.trendEmptyTitle); s('trnd-empty-body', t.trendEmptyBody);
   s('trnd-empty-cta', t.trendEmptyCta); s('trnd-empty-cta2', t.trendEmptyCta2);
   s('ftr', t.footer);
+  mxLang(l);
   renderCards();
 }
 
@@ -2072,6 +2283,8 @@ function showEmailPopup(eventId) {
   </div>\`;
   popup.addEventListener('click', (e) => { if (e.target === popup) { closeModal('email-popup'); location.reload(); } });
   document.body.appendChild(popup);
+  var popBtn = popup.querySelector('.gbtn');
+  if (popBtn) popBtn.insertAdjacentHTML('beforebegin', xPrefsHTML('pop') + '<div style="height:12px"></div>');
   setTimeout(() => { document.getElementById('popup-email')?.focus(); }, 100);
 }
 
@@ -2081,7 +2294,7 @@ async function submitPopupEmail() {
   if (!email || !email.includes('@')) { alert(t.invalidEmail); return; }
   if (!pendingEventId) { closeModal('email-popup'); return; }
   try {
-    await fetch('/api/subscribe', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ eventId: pendingEventId, email, utm: visitUtm() }) });
+    await fetch('/api/subscribe', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ eventId: pendingEventId, email, utm: visitUtm() }, xPrefsPayload('pop'))) });
     try { localStorage.setItem('seatx_last_email', email); } catch (_) { }
     await ensureAccount(email);
     await tryEnablePush(email);
@@ -2396,6 +2609,7 @@ let activeTab = 'home';
 // timeout to land after the layout settles.
 function goHomeAndAddEvent() {
   switchTab('home');
+  xPick('link');
   setTimeout(function() {
     const el = document.getElementById('qh-url');
     if (el) {
@@ -2406,6 +2620,7 @@ function goHomeAndAddEvent() {
 }
 function goHomeAndQueueMode() {
   switchTab('home');
+  xPick('queue');
   setTimeout(function() {
     const el = document.getElementById('queue-mode');
     if (el) {
@@ -2433,7 +2648,7 @@ function switchTab(name) {
   // Scroll to top on tab switch (app-like)
   window.scrollTo({ top: 0, behavior: 'instant' });
   // Lazy-load tab data on demand
-  if (name === 'alerts') loadAlertsFeed();
+  if (name === 'alerts') { loadAlertsFeed(); loadReturnInsight(); }
   if (name === 'account') renderAccountStatus();
   if (name === 'watching') {
     // Auto-load if we already have a saved email — saves a manual step.
@@ -2485,11 +2700,10 @@ async function renderUserAlertsList(email, targetId, lang) {
   const items = (data && Array.isArray(data.alerts)) ? data.alerts : [];
   if (items.length === 0) {
     target.innerHTML = ''
-      + '<div class="afeed-empty">'
-      +   '<div style="font-size:32px;opacity:.35;margin-bottom:10px">👁</div>'
-      +   '<div style="color:#fff;font-weight:700;font-size:14px;margin-bottom:6px">' + (tt.watchEmptyTitle || 'ما عندك مراقبات بعد') + '</div>'
-      +   '<div style="font-size:13px;margin-bottom:18px;max-width:380px;margin-left:auto;margin-right:auto">' + (tt.watchEmptyBody || 'أضف حدث من الرئيسية، وبعدها بتظهر مراقباتك هنا.') + '</div>'
-      +   '<button class="gbtn" style="padding:12px 18px;font-size:14px;border-radius:10px;max-width:260px" onclick="goHomeAndAddEvent()">' + (tt.emptyCtaAdd || 'أضف حدث') + '</button>'
+      + '<div class="x-empty"><span class="x-stamp">EMPTY</span>'
+      +   '<b>' + (tt.watchEmptyTitle || 'ما عندك مراقبات بعد') + '</b>'
+      +   '<p>' + (tt.watchEmptyBody || 'أضف حدث من الرئيسية، وبعدها بتظهر مراقباتك هنا.') + '</p>'
+      +   '<button type="button" class="x-act" onclick="goHomeAndAddEvent()">' + (tt.emptyCtaAdd || 'أضف حدث') + '</button>'
       + '</div>';
     return;
   }
@@ -2498,29 +2712,29 @@ async function renderUserAlertsList(email, targetId, lang) {
     // outer SSR template literal — that path produces broken JS, exactly the
     // failure mode we just removed). The handler reads the saved email from
     // localStorage instead. watchLookup() always stores it before this renders.
-    target.innerHTML = '<div class="afeed-list">' + items.map(a => {
-      const band = a.demand_band || 'low';
-      const heat = band === 'very_high' ? '🔥 ملتهب'
-                  : band === 'high'     ? '⚡ طلب عالي'
-                  : band === 'medium'   ? '👀 يرتفع'
-                  : '○ هادي';
-      const status = a.status === 'available' ? '⚡ متاح'
-                   : a.status === 'maybe_available' ? '👀 ربما' : '○ قيد المراقبة';
+    var who = '<div class="x-who"><span>' + xMsg('تنبيهات', 'Alerts for') + '</span><bdi>' + escapeHtmlClient(email) + '</bdi></div>';
+    target.innerHTML = who + '<div class="x-board">' + items.map(a => {
+      const st = a.status === 'available' ? 'open' : a.status === 'maybe_available' ? 'maybe' : 'sold';
+      const stLabel = st === 'open' ? xMsg('مقاعد متاحة الآن', 'Seats available now')
+                    : st === 'maybe' ? xMsg('ممكن ترجع · غير مؤكّد', 'Might return · unconfirmed')
+                    : xMsg('نفدت · نراقب رجوعها', 'Sold out · watching for returns');
       const safeUrl = a.event_url ? escapeHtmlClient(a.event_url) : '#';
+      var pref = [];
+      if (a.seat_category) pref.push(xMsg('الفئة: ', 'Category: ') + xCatLabel(a.seat_category));
+      if (a.max_price) pref.push(xMsg('سقف السعر: ', 'Max price: ') + a.max_price + xMsg(' ريال', ' SAR'));
       return ''
-        + '<div class="watch-row" data-event-id="' + a.event_id + '">'
-        +   '<div class="watch-row-main">'
-        +     '<div class="watch-row-title">' + escapeHtmlClient(a.title) + '</div>'
-        +     '<div class="watch-row-meta">' + status + ' · ' + heat + '</div>'
-        +   '</div>'
-        +   '<div class="watch-row-actions">'
-        +     '<a class="watch-act watch-act-open" href="' + safeUrl + '" target="_blank" rel="noopener" title="فتح صفحة التذاكر" aria-label="فتح صفحة التذاكر">'
-        +       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6"/><path d="M10 14L21 3"/><path d="M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></svg>'
-        +     '</a>'
-        +     '<button class="watch-act watch-act-stop" onclick="unsubscribeFromEvent(' + a.event_id + ', this)" title="إيقاف المتابعة" aria-label="إيقاف المتابعة">'
-        +       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18"/><path d="M6 6l12 12"/></svg>'
-        +     '</button>'
-        +   '</div>'
+        + '<div class="x-tk watch-row is-armed s-' + st + '" data-event-id="' + a.event_id + '">'
+        +   '<div class="x-main"><div class="x-date x-date-i">' + X_TICKET_SVG + '</div>'
+        +     '<div class="x-body"><div class="x-status"><i></i><span>' + stLabel + '</span></div>'
+        +       '<h3>' + escapeHtmlClient(xTitle(a.title)) + '</h3>'
+        +       (a.source_name ? '<div class="x-where"><small>' + escapeHtmlClient(a.source_name) + '</small></div>' : '')
+        +       (pref.length ? '<div class="x-prefline">' + escapeHtmlClient(pref.join(' · ')) + '</div>' : '')
+        +     '</div></div>'
+        +   '<div class="x-perf"></div>'
+        +   '<div class="x-stub x-armed"><div class="x-w-acts">'
+        +     '<a class="x-act out" href="' + safeUrl + '" target="_blank" rel="noopener">' + xMsg('افتح صفحة التذاكر', 'Open ticket page') + ' ↗</a>'
+        +     '<button type="button" class="x-ghost red" onclick="unsubscribeFromEvent(' + a.event_id + ', this)">' + xMsg('إيقاف', 'Stop') + '</button>'
+        +   '</div></div>'
         + '</div>';
     }).join('') + '</div>';
   } catch (e) {
@@ -2663,7 +2877,7 @@ async function loadFounderCounter() {
     }
     if (lifeEl && lRemain !== null) {
       lifeEl.innerHTML =
-        '<div style="font-size:12px;color:#c084fc;font-family:var(--mono);font-weight:700">'
+        '<div style="font-size:12px;color:var(--lime);font-family:var(--mono);font-weight:700">'
         + (ar ? '💎 باقي ' + lRemain + ' مقعد Lifetime من ' + d.lifetime_cap + ' — ثم يغلق للأبد'
               : '💎 ' + lRemain + ' of ' + d.lifetime_cap + ' Lifetime seats left — then closed forever')
         + '</div>';
@@ -2822,6 +3036,142 @@ function copyRefLink() {
 // Re-pull the alerts feed when the Alerts tab is opened or refresh tapped.
 // Filters out 'metadata_updated' — that's housekeeping noise, not a market
 // movement. Alerts tab shows ONLY: status_change, alert_sent, watcher_added.
+
+// =============================================================================
+// MIX DESIGN client helpers (B board + A ticket). No backticks / no dollar-brace
+// here: this block lives inside the server template literal.
+// =============================================================================
+function xMsg(ar, en) { return lang === 'en' ? en : ar; }
+function mxLang(l) {
+  document.querySelectorAll('[data-en]').forEach(function (el) {
+    if (!el.hasAttribute('data-ar')) el.setAttribute('data-ar', el.textContent);
+    el.textContent = l === 'en' ? el.getAttribute('data-en') : el.getAttribute('data-ar');
+  });
+  document.querySelectorAll('[data-en-ph]').forEach(function (el) {
+    if (!el.hasAttribute('data-ar-ph')) el.setAttribute('data-ar-ph', el.getAttribute('placeholder') || '');
+    el.setAttribute('placeholder', l === 'en' ? el.getAttribute('data-en-ph') : el.getAttribute('data-ar-ph'));
+  });
+}
+var X_TITLE_AR = [['Al Nassr', 'النصر'], ['Al-Nassr', 'النصر'], ['Al Hilal', 'الهلال'], ['Al-Hilal', 'الهلال'], ['Al Ittihad', 'الاتحاد'], ['Al Ahli', 'الأهلي'], ['Al Qadsiah', 'القادسية'], ['Al Shabab', 'الشباب'], ['Riyadh Season', 'موسم الرياض'], ['Boulevard World', 'بوليفارد وورلد'], [' vs ', ' × '], [' VS ', ' × ']];
+function xTitle(t) {
+  var s = String(t || '');
+  if (lang === 'en') return s;
+  X_TITLE_AR.forEach(function (p) { s = s.split(p[0]).join(p[1]); });
+  return s;
+}
+var X_TICKET_SVG = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8a2 2 0 0 0 2-2h14a2 2 0 0 0 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 0-2 2H5a2 2 0 0 0-2-2v-2a2 2 0 0 0 0-4z"/><path d="M14 6v12" stroke-dasharray="2 2"/></svg>';
+var X_CATS_C = [['any', 'أي فئة', 'Any category'], ['vip', 'VIP', 'VIP'], ['premium', 'بريميوم', 'Premium'], ['cat1', 'الفئة الأولى', 'Category 1'], ['cat2', 'الفئة الثانية', 'Category 2'], ['cat3', 'الفئة الثالثة', 'Category 3'], ['family', 'العائلات', 'Family']];
+function xCatLabel(v) {
+  for (var i = 0; i < X_CATS_C.length; i++) if (X_CATS_C[i][0] === v) return lang === 'en' ? X_CATS_C[i][2] : X_CATS_C[i][1];
+  return '';
+}
+function xPrefsHTML(sfx) {
+  var en = lang === 'en';
+  var h = '<div class="x-prefs"><label class="x-lbl" for="cat-' + sfx + '">' + (en ? 'Seat category' : 'درجة المقاعد') + '</label><select class="x-in" id="cat-' + sfx + '">';
+  X_CATS_C.forEach(function (c) { h += '<option value="' + c[0] + '">' + (en ? c[2] : c[1]) + '</option>'; });
+  h += '</select><label class="x-lbl" for="max-' + sfx + '">' + (en ? 'Max price per ticket (SAR, optional)' : 'أعلى سعر للتذكرة بالريال (اختياري)') + '</label>'
+    + '<input class="x-in" id="max-' + sfx + '" type="text" inputmode="numeric" maxlength="6" placeholder="' + (en ? 'e.g. 300' : 'مثال: 300') + '"/>'
+    + '<p class="x-note">' + (en ? 'Platforms do not show categories to automatic checks yet, so we alert you on any return and remind you of your category and cap.' : 'المنصات ما تعرض الفئة للفحص الآلي بعد، فننبّهك على أي رجوع ونذكّرك بفئتك وسقفك.') + '</p></div>';
+  return h;
+}
+function xPrefsPayload(sfx) {
+  var c = document.getElementById('cat-' + sfx);
+  var m = document.getElementById('max-' + sfx);
+  var out = {};
+  if (c && c.value && c.value !== 'any') out.seatCategory = c.value;
+  if (m && m.value.trim()) out.maxPrice = m.value.trim();
+  return out;
+}
+function xPick(name) {
+  ['link', 'queue', 'none'].forEach(function (k) {
+    var b = document.getElementById('pk-' + k);
+    if (b) b.setAttribute('aria-selected', k === name ? 'true' : 'false');
+  });
+  document.querySelectorAll('[data-pane]').forEach(function (el) {
+    el.classList.toggle('x-on-pane', el.getAttribute('data-pane') === name);
+  });
+  var first = name === 'link' ? 'qh-url' : name === 'queue' ? 'qm-event' : 'rq-event';
+  setTimeout(function () { var el = document.getElementById(first); if (el) { try { el.focus({ preventScroll: true }); } catch (_) { } } }, 60);
+}
+function xFilter(st, btn) {
+  document.querySelectorAll('#x-board .x-tk').forEach(function (r) { r.classList.toggle('hide', st !== 'all' && r.getAttribute('data-st') !== st); });
+  document.querySelectorAll('#x-filters button').forEach(function (b) { b.classList.toggle('on', b === btn); });
+}
+function xOpen(sfx) {
+  var stub = document.getElementById('stub-' + sfx);
+  if (!stub) return;
+  stub.classList.add('x-exp');
+  var em = document.getElementById('em-' + sfx);
+  try { var saved = localStorage.getItem('seatx_last_email'); if (em && saved && !em.value) em.value = saved; } catch (_) { }
+  setTimeout(function () { if (em) { try { em.focus({ preventScroll: true }); } catch (_) { } } }, 120);
+}
+async function xSub(eventId, sfx) {
+  var em = document.getElementById('em-' + sfx);
+  var err = document.getElementById('err-' + sfx);
+  var email = em ? em.value.trim() : '';
+  function fail(msg) { if (err) { err.textContent = msg; err.classList.add('on'); } }
+  if (err) err.classList.remove('on');
+  if (!email || email.indexOf('@') < 1) { fail(xMsg('اكتب إيميل صحيح', 'Enter a valid email')); return; }
+  var body = Object.assign({ eventId: eventId, email: email, utm: visitUtm() }, xPrefsPayload(sfx));
+  try {
+    var r = await fetch('/api/subscribe', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    var data = {};
+    try { data = await r.json(); } catch (_) { }
+    if (r.status === 403 && data.upgrade) { openUpgradeModal('pro'); return; }
+    if (data.error === 'invalid_max_price') { fail(xMsg('السعر لازم يكون رقم صحيح بالريال', 'Price must be a whole number in SAR')); return; }
+    if (!r.ok) { fail(xMsg('صار خطأ، جرّب مرة ثانية', 'Something went wrong, try again')); return; }
+    try { localStorage.setItem('seatx_last_email', email); } catch (_) { }
+    var stub = document.getElementById('stub-' + sfx);
+    if (stub) {
+      stub.classList.remove('x-exp'); stub.classList.add('x-armed');
+      var tk = stub.closest('.x-tk'); if (tk) tk.classList.add('is-armed');
+    }
+    tryEnablePush(email);
+    ensureAccount(email);
+    if (data.inserted) setTimeout(function () { showFirstAlertShareCard(email); }, 1200);
+  } catch (e) {
+    fail(xMsg('تعذّر الاتصال، جرّب مرة ثانية', 'Connection failed, try again'));
+  }
+}
+function xRefShow() {
+  var el = document.getElementById('ref-email');
+  var email = el ? el.value.trim() : '';
+  if (!email || email.indexOf('@') < 1) { alert(xMsg('اكتب إيميل صحيح', 'Enter a valid email')); return; }
+  try { localStorage.setItem('seatx_last_email', email); } catch (_) { }
+  loadAccountCard(email);
+}
+function xDayLabel(d) {
+  var now = new Date();
+  var a = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  var b = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  var diff = Math.round((a - b) / 86400000);
+  if (diff === 0) return xMsg('اليوم', 'Today');
+  if (diff === 1) return xMsg('أمس', 'Yesterday');
+  return d.getDate() + '/' + (d.getMonth() + 1);
+}
+async function loadReturnInsight() {
+  var box = document.getElementById('x-insight');
+  if (!box) return;
+  try {
+    var r = await fetch('/api/return-insight');
+    if (!r.ok) return;
+    var d = await r.json();
+    var p = box.querySelector('p');
+    if (!p) return;
+    if (d.ready) {
+      var pct = Math.round((d.peakShare || 0) * 100);
+      p.textContent = xMsg(
+        'أغلب الرجوع اللي رصدناه بين الساعة ' + d.peakHourFrom + ':00 و ' + d.peakHourTo + ':00 بتوقيت الرياض (' + pct + '٪ من ' + d.totalReturns + ' رجعة في ' + d.eventsWithReturns + ' فعالية).',
+        'Most returns we logged came between ' + d.peakHourFrom + ':00 and ' + d.peakHourTo + ':00 Riyadh time (' + pct + '% of ' + d.totalReturns + ' returns across ' + d.eventsWithReturns + ' events).');
+    } else {
+      p.textContent = xMsg(
+        'نسجّل كل رجوع تذاكر نرصده. نعرض متى ترجع عادة بعد ما نرصد رجوع في ' + d.minEvents + ' فعاليات على الأقل — الحين: ' + d.eventsWithReturns + '.',
+        'We log every ticket return we detect. We show when tickets usually return once we have returns in at least ' + d.minEvents + ' events — now: ' + d.eventsWithReturns + '.');
+    }
+    box.style.display = '';
+  } catch (_) { }
+}
+
 async function loadAlertsFeed() {
   const target = document.getElementById('alerts-list');
   if (!target) return;
@@ -2834,21 +3184,24 @@ async function loadAlertsFeed() {
     if (items.length === 0) {
       const tt = T[lang] || T.ar;
       target.innerHTML = ''
-        + '<div class="afeed-empty">'
-        +   '<div style="font-size:36px;opacity:.35;margin-bottom:10px">🔔</div>'
-        +   '<div style="color:#fff;font-weight:700;font-size:15px;margin-bottom:6px">' + (tt.alertsEmptyTitle || 'ما فيه تنبيهات حتى الآن') + '</div>'
-        +   '<div style="margin-bottom:18px;max-width:380px;margin-left:auto;margin-right:auto">' + (tt.alertsEmptyBody || 'إذا رجعت مقاعد أو ظهرت فرصة على حدث تتابعه، بنعرض التنبيه هنا.') + '</div>'
-        +   '<button class="gbtn" style="padding:12px 18px;font-size:14px;border-radius:10px;max-width:260px" onclick="goHomeAndAddEvent()">' + (tt.emptyCtaAdd || 'أضف حدث للمتابعة') + '</button>'
+        + '<div class="x-empty"><span class="x-stamp">QUIET</span>'
+        +   '<b>' + (tt.alertsEmptyTitle || 'ما فيه تنبيهات حتى الآن') + '</b>'
+        +   '<p>' + (tt.alertsEmptyBody || 'إذا رجعت مقاعد أو ظهرت فرصة على حدث تتابعه، بنعرض التنبيه هنا.') + '</p>'
+        +   '<button type="button" class="x-act" onclick="goHomeAndAddEvent()">' + (tt.emptyCtaAdd || 'أضف حدث للمتابعة') + '</button>'
         + '</div>';
       return;
     }
+    var lastDay = '';
     target.innerHTML = items.map(f => {
-      const cls = f.type === 'alert_sent' ? 'afeed-item afeed-alert'
-                : f.type === 'status_change' ? 'afeed-item afeed-hot'
-                : 'afeed-item';
+      const cls = f.type === 'alert_sent' ? 'x-al a-seat'
+                : (f.type === 'status_change' || f.type === 'availability_detected') ? 'x-al a-sale'
+                : 'x-al';
       const t2 = new Date(f.createdAt);
       const time = String(t2.getHours()).padStart(2, '0') + ':' + String(t2.getMinutes()).padStart(2, '0');
-      return '<div class="' + cls + '"><div class="afeed-msg">' + escapeHtmlClient(f.message || '') + '</div><div class="afeed-time">' + time + '</div></div>';
+      const day = xDayLabel(t2);
+      const head = day !== lastDay ? '<div class="x-day">' + day + '</div>' : '';
+      lastDay = day;
+      return head + '<div class="' + cls + '"><div class="x-date"><b>' + time + '</b></div><div class="x-al-m">' + escapeHtmlClient(xTitle(f.message || '')) + '</div></div>';
     }).join('');
   } catch (e) { /* keep last state */ }
 }
@@ -3226,11 +3579,17 @@ app.get('/events', async (_req: Request, res: Response) => {
   let rows: any[] = [];
   try { rows = (await pool.query(`SELECT id, title, status, watchers_count, event_date, location FROM events WHERE ${notDemoSql()} ORDER BY demand_score DESC, created_at DESC LIMIT 500`)).rows; } catch (_) { }
   const statusAr = (s: string) => s === 'available' ? '<span class="pill pro">متوفّرة</span>' : s === 'sold_out' ? '<span class="pill" style="color:#fb923c;border-color:rgba(251,146,60,.4)">نفدت</span>' : '<span class="pill">قيد المراقبة</span>';
-  const cards = rows.map(e => `
-    <a class="ev" href="/event/${e.id}">
-      <div class="ev-top"><span class="ev-title">${escapeHtml(e.title || '')}</span>${statusAr(e.status)}</div>
-      <div class="ev-meta">${e.event_date ? '📅 ' + escapeHtml(e.event_date) + ' · ' : ''}${e.location ? '📍 ' + escapeHtml(e.location) + ' · ' : ''}👥 ${e.watchers_count || 0} يتابعون</div>
-    </a>`).join('') || '<p class="mut">لا توجد أحداث مُراقبة حاليًا — أضف حدثك من الصفحة الرئيسية.</p>';
+  // Mix design: each event is a ticket; the stub opens the event page.
+  const cards = rows.map(e => {
+    const st = e.status === 'available' ? 'open' : e.status === 'maybe_available' ? 'maybe' : 'sold';
+    const stAr = st === 'open' ? 'مقاعد متاحة الآن' : st === 'maybe' ? 'ممكن ترجع · غير مؤكّد' : 'نفدت · نراقب رجوعها';
+    return `
+    <a class="xt s-${st}" href="/event/${e.id}">
+      <div class="xt-m">${xDateBox(e.event_date)}<div class="xt-b"><div class="xt-s"><i></i>${stAr}</div><div class="xt-t">${escapeHtml(arTitle(e.title || ''))}</div>${e.location ? `<div class="xt-w">${escapeHtml(e.location)}</div>` : ''}</div></div>
+      <div class="xt-p"></div>
+      <div class="xt-stub">فعّل التنبيه ←</div>
+    </a>`;
+  }).join('') || '<p class="mut">لا توجد أحداث مُراقبة حاليًا — أضف حدثك من الصفحة الرئيسية.</p>';
   const itemList = JSON.stringify({
     '@context': 'https://schema.org', '@type': 'ItemList',
     itemListElement: rows.slice(0, 100).map((e, i) => ({ '@type': 'ListItem', position: i + 1, url: `${SITE_URL}/event/${e.id}`, name: e.title })),
@@ -3243,11 +3602,23 @@ app.get('/events', async (_req: Request, res: Response) => {
     <div class="linkbox" style="margin-top:18px"><a class="btn" href="/">أضف حدثك + فعّل التنبيه</a></div>
     <style>
       .evlist{display:flex;flex-direction:column;gap:10px;margin-top:8px}
-      .ev{display:block;background:var(--surf);border:1px solid var(--border);border-radius:14px;padding:14px 16px;text-decoration:none}
-      .ev:hover{border-color:var(--lime)}
-      .ev-top{display:flex;justify-content:space-between;align-items:center;gap:10px}
-      .ev-title{font-weight:700;font-size:15.5px;color:var(--txt)}
-      .ev-meta{color:var(--txt2);font-size:13px;margin-top:5px}
+      .xt{position:relative;display:block;background:var(--surf);border:1px solid rgba(255,255,255,.12);border-radius:12px;overflow:hidden;text-decoration:none;--c:#ef4444}
+      .xt.s-open{--c:#a3e635}.xt.s-maybe{--c:#eab308}
+      .xt::before{content:"";position:absolute;inset-block:0;inset-inline-start:0;width:3px;background:var(--c)}
+      .xt:hover{border-color:rgba(163,230,53,.45)}
+      .xt-m{display:grid;grid-template-columns:54px 1fr;gap:12px;padding:12px 14px;padding-inline-start:16px;align-items:start}
+      .x-date{text-align:center;border:1px solid rgba(255,255,255,.12);border-radius:8px;padding:5px 0 4px;color:var(--txt)}
+      .x-date b{display:block;font-family:'IBM Plex Mono',monospace;font-size:20px;font-weight:600;line-height:1.1}
+      .x-date span{display:block;font-size:11px;color:var(--txt2)}
+      .x-date em{display:block;font-style:normal;font-family:'IBM Plex Mono',monospace;font-size:10.5px;color:var(--txt2);border-top:1px solid rgba(255,255,255,.07);margin-top:3px;padding-top:2px}
+      .x-date-i{display:grid;place-items:center;height:48px}
+      .xt-b{min-width:0}
+      .xt-s{display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:700;color:var(--c)}
+      .xt-s i{width:7px;height:7px;border-radius:50%;background:var(--c)}
+      .xt-t{font-weight:700;font-size:17px;color:var(--txt);line-height:1.35}
+      .xt-w{color:var(--txt2);font-size:13px}
+      .xt-p{border-top:2px dashed rgba(255,255,255,.12);margin:0 14px}
+      .xt-stub{padding:10px 14px 12px;color:#a3e635;font-weight:700;font-size:14.5px}
       h1{color:var(--txt);line-height:1.5}
     </style>`;
   res.type('html').send(pageShell('تذاكر الأحداث في السعودية — SeatX', inner, {
@@ -3305,6 +3676,12 @@ app.post('/api/subscribe', async (req: Request, res: Response) => {
     }
     const { eventId, email } = req.body || {};
     const utm = typeof req.body?.utm === 'string' ? req.body.utm.slice(0, 120) : null;
+    // Optional seat category + price cap. Absent = any / no cap (old clients).
+    const prefsParsed = parseAlertPrefs(req.body?.seatCategory, req.body?.maxPrice);
+    if (!prefsParsed.ok) {
+      return res.status(400).json({ error: prefsParsed.error });
+    }
+    const prefs = prefsParsed.prefs;
     const idNum = parseInt(String(eventId), 10);
     if (!Number.isFinite(idNum) || idNum <= 0) {
       return res.status(400).json({ error: 'invalid_event_id' });
@@ -3325,6 +3702,11 @@ app.post('/api/subscribe', async (req: Request, res: Response) => {
       [idNum, email]
     );
     if ((existing.rowCount ?? 0) > 0) {
+      // Re-submitting the form updates the category / cap of the same alert.
+      if (prefs.seatCategory !== null || prefs.maxPrice !== null) {
+        await pool.query('UPDATE subscriptions SET seat_category=$1, max_price=$2 WHERE id=$3',
+          [prefs.seatCategory, prefs.maxPrice, existing.rows[0].id]);
+      }
       return res.json({ success: true, alreadySubscribed: true });
     }
 
@@ -3339,11 +3721,11 @@ app.post('/api/subscribe', async (req: Request, res: Response) => {
     }
 
     const ins = await pool.query(
-      `INSERT INTO subscriptions (event_id, email, monitoring_status, utm)
-       VALUES ($1, $2, 'active', $3)
+      `INSERT INTO subscriptions (event_id, email, monitoring_status, utm, seat_category, max_price)
+       VALUES ($1, $2, 'active', $3, $4, $5)
        ON CONFLICT (event_id, email) DO NOTHING
        RETURNING id`,
-      [idNum, email, utm]
+      [idNum, email, utm, prefs.seatCategory, prefs.maxPrice]
     );
     const inserted = (ins.rowCount ?? 0) > 0;
     if (inserted) {
@@ -3351,7 +3733,7 @@ app.post('/api/subscribe', async (req: Request, res: Response) => {
       try {
         const ev = await pool.query('SELECT title FROM events WHERE id=$1', [idNum]);
         if (ev.rows[0]) {
-          await logActivity(idNum, 'watcher_added', `👥 ${ev.rows[0].title} — متابع جديد انضم للسوق`);
+          await logActivity(idNum, 'watcher_added', `👥 ${ev.rows[0].title} — متابع جديد بدأ المتابعة`);
         }
       } catch (_) { }
       // Referral qualification: a real watch is the gate. Best-effort, never
@@ -3385,7 +3767,7 @@ app.get('/api/my-alerts', async (req: Request, res: Response) => {
     // leaking real emails to logs.
     console.log('[my-alerts] access:', getIP(req), eh);
     const r = await pool.query(
-      `SELECT s.event_id, s.monitoring_status, s.created_at, e.title, e.status, e.demand_band, e.event_url
+      `SELECT s.event_id, s.monitoring_status, s.created_at, s.seat_category, s.max_price, e.title, e.status, e.demand_band, e.event_url, e.event_date, e.location, e.source_name
        FROM subscriptions s
        JOIN events e ON e.id = s.event_id
        WHERE s.email = $1
@@ -4097,6 +4479,13 @@ app.post('/api/waitlist', async (req: Request, res: Response) => {
   } catch (e: any) {
     res.status(500).json({ error: 'server_error', message: e.message });
   }
+});
+
+// «متى ترجع التذاكر عادة» — real logged returns only; ready=false until
+// RETURNS_MIN_EVENTS distinct events have a return. Never an estimate.
+app.get('/api/return-insight', async (req: Request, res: Response) => {
+  if (!rateLimit('ri:' + getIP(req), 30, 60_000)) return res.status(429).json({ error: 'rate_limit' });
+  res.json(await getReturnInsight());
 });
 
 app.get('/api/feed', async (req: Request, res: Response) => {

@@ -78,6 +78,8 @@ export interface AlertPayload {
   detectedSignals: string[];
   url: string;
   recipientEmail: string;
+  // Optional one-line reminder of the subscriber's seat category / price cap.
+  prefsNote?: string;
 }
 
 export interface DemandResult {

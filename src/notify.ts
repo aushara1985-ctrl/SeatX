@@ -106,6 +106,7 @@ async function sendEmailAlert(payload: AlertPayload): Promise<void> {
         <div style="font-size:18px;font-weight:700;color:#fff;margin-bottom:8px">${eventTitle}</div>
         <div style="font-size:24px;font-weight:900;color:#a3e635;margin-bottom:12px">${statusLabel}</div>
         <div style="font-size:12px;color:#71717a;margin-bottom:16px">Signals: ${detectedSignals.join(', ')}</div>
+        ${payload.prefsNote ? `<div style="font-size:13px;color:#a3e635;margin-bottom:14px" dir="rtl">${escapeHtml(payload.prefsNote)}</div>` : ''}
         <a href="${url}" style="display:inline-block;background:#a3e635;color:#000;font-weight:700;padding:12px 24px;border-radius:10px;text-decoration:none;font-size:14px">احجز الآن →</a>
       </div>
       <div style="font-size:11px;color:#3f3f46;text-align:center">SeatX · 🇸🇦 Saudi Arabia</div>
@@ -217,6 +218,7 @@ async function sendEmailAlertWithAgentMessage(
       <div style="background:#11141b;border:1px solid rgba(255,255,255,.09);border-radius:12px;padding:20px;margin-bottom:20px">
         <div style="font-size:18px;font-weight:700;color:#fff;margin-bottom:12px">${escapeHtml(eventTitle)}</div>
         <div style="font-size:14px;color:#e4e4e7;line-height:1.7;margin-bottom:16px">${bodyHtml}</div>
+        ${payload.prefsNote ? `<div style="font-size:13px;color:#a3e635;margin-bottom:14px">${escapeHtml(payload.prefsNote)}</div>` : ''}
         <a href="${escapeAttr(ctaUrl)}" style="display:inline-block;background:#a3e635;color:#000;font-weight:700;padding:12px 24px;border-radius:10px;text-decoration:none;font-size:14px">${escapeHtml(ctaLabel)} →</a>
       </div>
       <div style="font-size:11px;color:#3f3f46;text-align:center" dir="ltr">SeatX · 🇸🇦 Saudi Arabia</div>
