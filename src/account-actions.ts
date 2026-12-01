@@ -7,6 +7,7 @@ import express from 'express';
 import { createHash, randomBytes } from 'crypto';
 import { pool } from './db';
 import { sendMail } from './lifecycle';
+import { pushToEmail } from './request-matcher';
 import { cancelStripeSubscription, billingEnabled } from './billing';
 
 const SITE = () => (process.env.PUBLIC_BASE_URL || 'https://www.seatx.space').replace(/\/$/, '');
@@ -111,6 +112,8 @@ export function registerAccountActions(app: Express, deps: { isValidEmail: (e: a
       if (has.rows[0]) {
         const token = await issueToken(email);
         const link = SITE() + '/account/manage?t=' + token;
+        // Heads-up on the device too (no link in the push: the one-time link only travels by email).
+        await pushToEmail(email, 'طلب إدارة حسابك', 'أرسلنا رابط إدارة الحساب لإيميلك. إذا ما طلبته تجاهله.', SITE() + '/');
         await sendMail(email, 'إدارة حسابك في SeatX · Manage your SeatX account',
           `<div style="font-family:sans-serif;direction:rtl;text-align:right;max-width:480px;margin:0 auto;background:#0a0b0f;color:#f4f4f5;padding:28px;border-radius:14px">
             <div style="font-size:22px;font-weight:900;color:#a3e635">SEAT<span style="color:#fff">X</span></div>

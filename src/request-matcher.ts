@@ -6,6 +6,22 @@
 import { pool, notDemoSql } from './db';
 import { sendMail } from './lifecycle';
 import { maxActiveEvents, isProActive } from './plans';
+import { sendPush, isPushAvailable } from './push';
+
+// Same existing Firebase Web Push channel the ticket alerts use; silent no-op without admin creds.
+export async function pushToEmail(email: string, title: string, body: string, url: string, eventId = 0): Promise<boolean> {
+  if (!isPushAvailable()) return false;
+  let any = false;
+  try {
+    const t = await pool.query('SELECT token FROM push_subscriptions WHERE email=$1', [email]);
+    for (const { token } of t.rows) {
+      const r = await sendPush(token, { title, body, url, eventId });
+      if (r.invalidToken) await pool.query('DELETE FROM push_subscriptions WHERE token=$1', [token]).catch(() => {});
+      else if (r.ok) any = true;
+    }
+  } catch (e: any) { console.error('[push] matcher push failed:', e?.message); }
+  return any;
+}
 
 const SITE = () => (process.env.PUBLIC_BASE_URL || 'https://www.seatx.space').replace(/\/$/, '');
 
@@ -69,7 +85,9 @@ export async function matchEventRequests(): Promise<number> {
     const body = watching
       ? `لقينا الحدث اللي طلبته «${escHtml(best.e.title)}» (${statusAr(best.e.status)}). فعّلنا لك التنبيه، وإذا رجعت المقاعد يوصلك إيميل مباشرة.`
       : `لقينا الحدث اللي طلبته «${escHtml(best.e.title)}» (${statusAr(best.e.status)}). تنبيهك الحالي مشغول بفعالية ثانية في الخطة المجانية، افتح الحدث وفعّل التنبيه بضغطة.`;
-    const ok = await sendMail(r.email, 'لقينا الحدث اللي طلبته · SeatX', mailHtml('لقينا الحدث اللي طلبته', body, `${SITE()}/event/${best.e.id}`, 'افتح الحدث'));
+    const pushed = await pushToEmail(r.email, 'لقينا الحدث اللي طلبته', `${best.e.title} — ${statusAr(best.e.status)}`, `${SITE()}/event/${best.e.id}`, best.e.id);
+    const mailed = await sendMail(r.email, 'لقينا الحدث اللي طلبته · SeatX', mailHtml('لقينا الحدث اللي طلبته', body, `${SITE()}/event/${best.e.id}`, 'افتح الحدث'));
+    const ok = mailed || pushed;
     // If the mail could not go out, put the request back so the next pass retries (the alert row is idempotent).
     await pool.query(`UPDATE event_requests SET status=$2 WHERE id=$1`, [r.id, ok ? 'notified' : 'pending']);
     done++;
@@ -96,7 +114,9 @@ export async function notifyQueueAlternatives(): Promise<number> {
       [q.id, e.id + ',', '%' + e.id + ',%']);
     if (!claim.rows[0]) continue;
     const body = `ظهر مسار رسمي ثاني لنفس الحدث اللي أنت منتظره: «${escHtml(e.title)}»${e.source_name ? ' على ' + escHtml(e.source_name) : ''} — الحالة الحين: ${statusAr(e.status)}. هذا ما يغيّر رقمك في الكيو، بس يمكن تحجز من هنا مباشرة.`;
-    const ok = await sendMail(q.email, 'ظهر مسار رسمي ثاني لحدثك · SeatX', mailHtml('مسار رسمي ثاني لنفس الحدث', body, e.event_url || `${SITE()}/event/${e.id}`, 'افتح المصدر الرسمي'));
+    const pushed = await pushToEmail(q.email, 'ظهر مسار رسمي ثاني لحدثك', `${e.title} — ${statusAr(e.status)}`, e.event_url || `${SITE()}/event/${e.id}`, e.id);
+    const mailed = await sendMail(q.email, 'ظهر مسار رسمي ثاني لحدثك · SeatX', mailHtml('مسار رسمي ثاني لنفس الحدث', body, e.event_url || `${SITE()}/event/${e.id}`, 'افتح المصدر الرسمي'));
+    const ok = mailed || pushed;
     if (!ok) await pool.query(`UPDATE queue_watch SET alt_notified_event_ids = REPLACE(COALESCE(alt_notified_event_ids,''), $2, '') WHERE id=$1`, [q.id, e.id + ',']);
     else sent++;
   }
