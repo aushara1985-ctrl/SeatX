@@ -12,8 +12,13 @@ import { getPublicConfig } from './push';
 import { parseRefCode, referralFriendDays, referralTotalDays, referralProgressLine, referralShareText } from './referral-policy';
 import { qualifyReferral } from './referral';
 import { registerLegal } from './legal';
+import { maxActiveEvents, isProActive } from './plans';
+import { registerBilling, registerBillingWebhook, billingEnabled } from './billing';
+import { registerAccountActions } from './account-actions';
+import { findAlternativesNow, runRequestMatcherPass } from './request-matcher';
 
 const app = express();
+registerBillingWebhook(app); // raw body for Stripe signature, must precede express.json()
 app.use(express.json({ limit: '64kb' }));
 
 // Canonical site origin for SEO (all canonical/og/sitemap URLs use this).
@@ -27,7 +32,8 @@ const SEO_FAQ: Array<[string, string]> = [
   ['هل SeatX يبيع تذاكر؟', 'لا. SeatX ما يبيع ولا يعيد بيع التذاكر. يبيع السرعة والأولوية في التنبيه، والشراء يتم من المصدر الرسمي.'],
   ['هل SeatX يتجاوز طابور الانتظار؟', 'لا. SeatX لا يتجاوز الطوابير ولا يحجز عنك. دوره إنه يخبرك بسرعة إذا رجعت مقاعد.'],
   ['هل فيه وقت مضمون لرجوع التذاكر؟', 'لا. ما فيه وقت أو ضمان لرجوع التذاكر، لكن SeatX يراقب باستمرار وينبّهك لحظة ما يرجع شي.'],
-  ['كم سعر SeatX؟', 'فيه تجربة مجانية 7 أيام. بعدها خطة الأولوية بسعر المؤسسين 9 دولار شهريًا لأول 1000 مشترك (بعدها 19 دولار)، ووصول مدى الحياة بـ 199 دولار دفعة واحدة لأول 100.'],
+  ['كم سعر SeatX؟', 'فيه تجربة مجانية 7 أيام. بعدها خطة الأولوية بسعر المؤسسين 9 دولار شهريًا لأول 1000 مشترك (بعدها 19 دولار) أو 90 دولار تُدفع مرة وحدة بالسنة، ووصول مدى الحياة بـ 199 دولار دفعة واحدة لأول 100.'],
+  ['كيف ألغي اشتراكي أو أحذف بياناتي؟', 'من تبويب «حسابي» اضغط «إدارة حسابي»، نرسل لك رابط على إيميلك (يشتغل 30 دقيقة) وتقدر منه تنزّل بياناتك، تلغي اشتراكك، أو تحذف حسابك نهائيًا.'],
   ['كيف أبدأ؟', 'افتح seatx.space، اختر الحدث اللي تبغاه أو أضف حدثك، وفعّل التنبيه ببريدك. التجربة المجانية تبدأ تلقائيًا.'],
 ];
 const faqLdBlock = () => ({
@@ -1318,6 +1324,14 @@ ${fanxOn ? `
     <div id="acc-ref-body"><div class="x-mail" style="margin-top:10px"><input class="x-in" type="email" id="ref-email" placeholder="your@email.com" autocomplete="email"/><button type="button" onclick="xRefShow()" data-en="Get my link">رابط دعوتي</button></div></div>
   </div>
 
+  <!-- Manage my account: export / cancel / delete, through a one-time link sent to the account email -->
+  <div class="acc-block" id="acc-manage-block">
+    <div class="acc-h" data-en="Manage my account">إدارة حسابي</div>
+    <div class="acc-sub" data-en="Download your data, cancel your plan or delete your account. We email you a one-time link first." style="margin-top:6px">نزّل بياناتك، ألغِ اشتراكك، أو احذف حسابك. نرسل لك رابط لمرة وحدة على إيميلك أول.</div>
+    <div class="x-mail" style="margin-top:10px"><input class="x-in" type="email" id="manage-email" placeholder="your@email.com" autocomplete="email"/><button type="button" onclick="xManageLink()" data-en="Email me the link">أرسل لي الرابط</button></div>
+    <div id="manage-msg" style="font-size:12px;color:var(--muted2);margin-top:8px"></div>
+  </div>
+
   <!-- Notification status (push permission + saved email indicator) -->
   <div class="acc-block">
     <div class="acc-h" id="acc-notif-h">التنبيهات</div>
@@ -2108,8 +2122,34 @@ function qmResetForm() {
   document.getElementById('qm-event')?.focus();
 }
 
+// Real answer for Queue Mode: other official paths we already watch + the real return pattern (or an honest "still collecting").
+function qmRealBlock(extra) {
+  var ar = lang === 'ar';
+  var alts = (extra && extra.alternatives) || [];
+  var st = function (s) { return s === 'available' ? (ar ? 'متاح الآن' : 'available now') : s === 'maybe_available' ? (ar ? 'ممكن ترجع' : 'might return') : (ar ? 'نافد، نراقبه' : 'sold out, watching'); };
+  var h = '<div class="qm-result-watch-title">' + (ar ? 'مسارات رسمية ثانية نراقبها الحين' : 'Other official paths we already watch') + '</div>';
+  if (alts.length) {
+    h += '<ul class="qm-result-watch-list">';
+    for (var i = 0; i < alts.length; i++) {
+      h += '<li>· <a href="' + escapeHtmlClient(alts[i].url) + '" style="color:var(--lime)">' + escapeHtmlClient(alts[i].title) + '</a> · ' + st(alts[i].status) + '</li>';
+    }
+    h += '</ul>';
+  } else {
+    h += '<div class="qm-result-body">' + (ar ? 'ما لقينا مسار ثاني لهذا الحدث الحين. نراقب، وأول ما يظهر واحد يوصلك إيميل.' : 'No second path for this event yet. We keep watching and email you the moment one appears.') + '</div>';
+  }
+  var ri = extra && extra.returnInsight;
+  h += '<div class="qm-result-watch-title">' + (ar ? 'هل الانتظار يستاهل؟' : 'Is the wait worth it?') + '</div>';
+  if (ri && ri.ready) {
+    var f = function (n) { return (n < 10 ? '0' : '') + n + ':00'; };
+    h += '<div class="qm-result-body">' + (ar ? 'من ' + ri.totalReturns + ' رجوع تذاكر مسجّل فعليًا، أكثر وقت ترجع فيه التذاكر بتوقيت الرياض بين ' + f(ri.peakHourFrom) + ' و ' + f(ri.peakHourTo) + '. هذا نمط مسجّل وليس ضمان.' : 'Across ' + ri.totalReturns + ' logged ticket returns, most happen between ' + f(ri.peakHourFrom) + ' and ' + f(ri.peakHourTo) + ' Riyadh time. A recorded pattern, not a guarantee.') + '</div>';
+  } else {
+    h += '<div class="qm-result-body">' + (ar ? 'نجمع الحين بيانات رجوع حقيقية من الأحداث. ما عندنا رقم نعطيك إياه قبل ما يكتمل، وما راح نخترع تقدير.' : 'We are still collecting real return data. We will not invent an estimate before there is enough.') + '</div>';
+  }
+  return h;
+}
+
 // Build the rich success card (called from queueModeSubmit on 200).
-function qmBuildResultCard(eventName, source, queuePos) {
+function qmBuildResultCard(eventName, source, queuePos, extra) {
   const tt = T[lang] || T.ar;
   const sourceLabel = source === 'webook' ? 'Webook'
                     : source === 'ticketmaster' ? 'Ticketmaster'
@@ -2136,6 +2176,7 @@ function qmBuildResultCard(eventName, source, queuePos) {
     +     '<li>· ' + (tt.qmWatchB3 || 'باقة مختلفة') + '</li>'
     +     '<li>· ' + (tt.qmWatchB4 || 'تغير مهم في التوفر') + '</li>'
     +   '</ul>'
+    +   qmRealBlock(extra)
     +   '<div class="qm-result-disclaimer">' + (tt.qmDisclaimer || 'SeatX لا يتجاوز الكيو، لا يشتري بدالك، ولا يضمن التذاكر.') + '</div>'
     +   '<button class="qm-result-again" type="button" onclick="qmResetForm()">' + (tt.qmAnother || 'إرسال طلب ثاني') + '</button>'
     + '</div>';
@@ -2168,13 +2209,14 @@ async function queueModeSubmit() {
       }),
     });
     if (!res.ok) throw new Error('submit failed');
+    var qmData = await res.json().catch(function () { return {}; });
     try { localStorage.setItem('seatx_last_email', email); } catch (_) { }
     ensureAccount(email);
     // Hide the form, show the rich success card with summary + watch list.
     document.querySelectorAll('#queue-mode .form-label, #queue-mode .form-input, #queue-mode .qm-seg, #queue-mode #qm-btn, #queue-mode #qm-bullets, #queue-mode #qm-disclaimer').forEach(el => { el.style.display = 'none'; });
     const conf = document.getElementById('qm-confirm');
     if (conf) {
-      conf.innerHTML = qmBuildResultCard(eventName, source, queuePos);
+      conf.innerHTML = qmBuildResultCard(eventName, source, queuePos, qmData);
       conf.style.display = 'block';
       conf.style.background = 'transparent';
       conf.style.border = 'none';
@@ -2368,6 +2410,9 @@ function applyProPer() {
 }
 function setProPer(p) { proPer = p === 'month' ? 'month' : 'year'; applyProPer(); }
 
+var BILLING_ON = false;
+try { fetch('/api/billing-config').then(function (r) { return r.json(); }).then(function (c) { BILLING_ON = !!(c && c.enabled); }).catch(function () { }); } catch (_) { }
+
 function openUpgradeModal(plan) {
   if (plan === 'pro' && proPer === 'year') plan = 'pro_yearly';
   const t = T[lang];
@@ -2377,10 +2422,10 @@ function openUpgradeModal(plan) {
   m.className = 'modal-overlay';
   m.id = 'upgrade-modal';
   m.innerHTML = \`<div class="modal-box">
-    <div class="modal-title">\${t.upgradeTitle.replace('{plan}', planLabel)}</div>
-    <div class="modal-sub">\${t.upgradeSub}</div>
+    <div class="modal-title">\${BILLING_ON && plan !== 'entry' ? (lang === 'ar' ? 'فعّل ' : 'Activate ') + planLabel : t.upgradeTitle.replace('{plan}', planLabel)}</div>
+    <div class="modal-sub">\${BILLING_ON && plan !== 'entry' ? (lang === 'ar' ? 'بننقلك لصفحة الدفع الآمنة من Stripe. ما نحفظ بيانات بطاقتك.' : 'You will be taken to Stripe secure checkout. We never store your card.') : t.upgradeSub}</div>
     <input class="modal-input" id="upgrade-email" type="email" placeholder="\${t.emailPh}" autocomplete="email"/>
-    <button class="gbtn" style="width:100%;padding:12px;font-size:14px;border-radius:10px" onclick="submitUpgrade('\${plan}')">\${t.upgradeBtn}</button>
+    <button class="gbtn" style="width:100%;padding:12px;font-size:14px;border-radius:10px" onclick="submitUpgrade('\${plan}')">\${BILLING_ON && plan !== 'entry' ? (lang === 'ar' ? 'ادفع الحين' : 'Pay now') : t.upgradeBtn}</button>
     <button class="modal-skip" onclick="closeModal('upgrade-modal')">\${t.closeBtn}</button>
   </div>\`;
   m.addEventListener('click', (e) => { if (e.target === m) closeModal('upgrade-modal'); });
@@ -2392,6 +2437,14 @@ async function submitUpgrade(plan) {
   const t = T[lang];
   const email = document.getElementById('upgrade-email')?.value?.trim();
   if (!email || !email.includes('@')) { alert(t.invalidEmail); return; }
+  if (BILLING_ON && plan !== 'entry') {
+    try {
+      const cr = await fetch('/api/checkout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, plan }) });
+      const cj = await cr.json().catch(function () { return {}; });
+      if (cr.ok && cj.url) { window.location.href = cj.url; return; }
+      if (cj.error === 'lifetime_sold_out') { alert(lang === 'ar' ? 'مقاعد مدى الحياة خلصت. جرّب Pro السنوي.' : 'Lifetime seats are sold out. Try Pro yearly.'); return; }
+    } catch (_) { }
+  }
   try {
     await fetch('/api/waitlist', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, plan }) });
   } catch (_) { }
@@ -3140,6 +3193,16 @@ async function xSub(eventId, sfx) {
     fail(xMsg('تعذّر الاتصال، جرّب مرة ثانية', 'Connection failed, try again'));
   }
 }
+async function xManageLink() {
+  var el = document.getElementById('manage-email');
+  var msg = document.getElementById('manage-msg');
+  var email = el ? el.value.trim() : '';
+  if (!email || email.indexOf('@') < 1) { alert(xMsg('اكتب إيميل صحيح', 'Enter a valid email')); return; }
+  try {
+    var r = await fetch('/api/account/manage-link', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: email }) });
+    if (msg) msg.textContent = r.ok ? xMsg('إذا عندك حساب، وصلك إيميل فيه الرابط (يشتغل 30 دقيقة).', 'If you have an account, an email with the link is on its way (valid 30 minutes).') : xMsg('جرّب بعد شوي.', 'Try again in a moment.');
+  } catch (_) { if (msg) msg.textContent = xMsg('جرّب بعد شوي.', 'Try again in a moment.'); }
+}
 function xRefShow() {
   var el = document.getElementById('ref-email');
   var email = el ? el.value.trim() : '';
@@ -3411,7 +3474,21 @@ app.get('/', async (_req: Request, res: Response) => {
 });
 
 // ── SEO / GEO ────────────────────────────────────────────────────────────────
-registerLegal(app, SITE_URL);
+registerLegal(app, SITE_URL, billingEnabled);
+
+registerBilling(app, { isValidEmail, rateLimit, getIP });
+registerAccountActions(app, { isValidEmail, rateLimit, getIP, hashEmail });
+
+// Health probe (Railway / uptime checks): proves the process is up and the database answers.
+app.get('/api/health', async (_req: Request, res: Response) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    await pool.query('SELECT 1');
+    res.json({ ok: true, db: true, time: new Date().toISOString() });
+  } catch (_) {
+    res.status(503).json({ ok: false, db: false });
+  }
+});
 
 app.get('/robots.txt', (_req: Request, res: Response) => {
   res.type('text/plain').send(
@@ -3457,7 +3534,7 @@ function llmsBody(full: boolean): string {
 
 ## Pricing (USD)
 - Free trial: 7 days, starts automatically.
-- Priority plan: $9/month founder price for the first 1000 subscribers (then $19/month).
+- Priority plan: $90 billed once a year, or $9/month founder price for the first 1000 subscribers (then $19/month).
 - Lifetime access: $199 one-time, first 100 only.
 
 ## How to start
@@ -3717,13 +3794,15 @@ app.post('/api/subscribe', async (req: Request, res: Response) => {
       return res.json({ success: true, alreadySubscribed: true });
     }
 
-    // Free plan: 1 active event per email. pending/error do not count.
+    // Free plan: 1 active event per email; trial/Pro/Lifetime watch many. pending/error do not count.
     const activeCount = await getActiveEventCount(email);
-    if (activeCount >= 1) {
+    const accRow = await pool.query('SELECT plan, pro_until FROM accounts WHERE email=$1', [email]).catch(() => ({ rows: [] as any[] }));
+    const maxEvents = maxActiveEvents(isProActive(accRow.rows[0]));
+    if (activeCount >= maxEvents) {
       return res.status(403).json({
         error: 'limit_reached',
-        message: 'Free plan: 1 active event. Upgrade for more.',
-        upgrade: true,
+        message: maxEvents === 1 ? 'Free plan: 1 active event. Upgrade for more.' : 'You are watching the maximum number of events.',
+        upgrade: maxEvents === 1,
       });
     }
 
@@ -4459,7 +4538,13 @@ app.post('/api/queue-watch', async (req: Request, res: Response) => {
        VALUES ($1, $2, $3, $4, $5)`,
       [email, eventName.trim(), src, pos, qUrl]
     );
-    res.json({ success: true });
+    // Real answer, not a promise: other official paths we ALREADY watch for this event, with live status,
+    // and the real return pattern once enough returns are logged (never an estimate).
+    let alternatives: any[] = [];
+    try { alternatives = await findAlternativesNow(eventName.trim(), qUrl); } catch (_) { }
+    let insight: any = null;
+    try { insight = await getReturnInsight(); } catch (_) { }
+    res.json({ success: true, alternatives, returnInsight: insight });
   } catch (e: any) {
     res.status(500).json({ error: 'server_error', message: e.message });
   }
@@ -4654,6 +4739,8 @@ app.listen(PORT, async () => {
   if (process.env.DATABASE_URL) {
     // Trial-end reminders (2 days before + last day), hourly, future-ending trials only.
     setTimeout(() => { runTrialReminders(); setInterval(() => { runTrialReminders(); }, 3600_000); }, 90_000);
+    // «ما عندي رابط» requests + Queue Mode second-path alerts: matched against real events, every 10 minutes.
+    setTimeout(() => { runRequestMatcherPass(); setInterval(() => { runRequestMatcherPass(); }, 600_000); }, 120_000);
     setTimeout(async () => {
       try { await runMonitorCycle(); } catch (e) { console.error('[monitor] cycle error:', e); }
       setInterval(() => { runMonitorCycle().catch(e => console.error('[monitor]', e)); }, 15000);

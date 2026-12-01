@@ -4,6 +4,7 @@
 // once per account. No backfill: the welcome is only triggered by a brand-new
 // signup, and reminders only target trials that still end in the future.
 import { pool } from './db';
+import { billingEnabled } from './billing';
 
 const SITE = (process.env.PUBLIC_BASE_URL || 'https://www.seatx.space').replace(/\/$/, '');
 
@@ -33,6 +34,9 @@ function wrap(arTitle: string, arBody: string, enTitle: string, enBody: string):
 }
 
 function build(kind: Kind): { subject: string; html: string } {
+  const paid = billingEnabled();
+  const PRO_AR = paid ? 'تبغى تكمل بنفس السرعة؟ رقّ لـ Pro من تبويب «حسابي» في الموقع.' : 'باقة Pro المدفوعة: سجّل في قائمة الانتظار من تبويب «حسابي» وتوصلك رسالة أول ما يفتح الدفع.';
+  const PRO_EN = paid ? 'Want to keep the speed? Upgrade to Pro from the Account tab.' : 'Paid Pro: join the waitlist from the Account tab and we email you when checkout opens.';
   if (kind === 'welcome') {
     return {
       subject: 'هلا فيك في SeatX · Welcome to SeatX',
@@ -49,9 +53,9 @@ function build(kind: Kind): { subject: string; html: string } {
       subject: 'باقي يومين على نهاية تجربتك · 2 days left in your SeatX trial',
       html: wrap(
         'باقي يومين على نهاية تجربتك',
-        'تنتهي تجربتك المجانية بعد يومين تقريباً. بعدها يبقى حسابك مجاني وتنبيهاتك تصير أبطأ، وتبقى أحداثك محفوظة.<br>تبغى تمدد؟ ادعُ صديق: كل دعوة مؤهلة تعطيك +١ يوم مجاناً. باقة Pro المدفوعة «قريباً».',
+        'تنتهي تجربتك المجانية بعد يومين تقريباً. بعدها يبقى حسابك مجاني وتنبيهاتك تصير أبطأ، وتبقى أحداثك محفوظة.<br>تبغى تمدد؟ ادعُ صاحبين وتاخذ أسبوع Pro، وكل صاحب زيادة 3 أيام. ' + PRO_AR,
         '2 days left in your trial',
-        'Your free trial ends in about 2 days. After that your account stays free with slower alerts, and your watched events are kept. Invite a friend for +1 free day per qualified invite. Paid Pro is coming soon.'
+        'Your free trial ends in about 2 days. After that your account stays free with slower alerts, and your watched events are kept. Invite 2 friends for a free week of Pro, +3 days for each extra friend. ' + PRO_EN
       ),
     };
   }
@@ -59,14 +63,14 @@ function build(kind: Kind): { subject: string; html: string } {
     subject: 'اليوم آخر يوم في تجربتك · Last day of your SeatX trial',
     html: wrap(
       'اليوم آخر يوم في تجربتك',
-      'تنتهي تجربتك المجانية خلال أقل من ٢٤ ساعة. بعدها يبقى حسابك مجاني بتنبيهات أبطأ، وأحداثك محفوظة.<br>تبغى يوم إضافي؟ ادعُ صديق وتاخذ +١ يوم مجاناً لكل دعوة مؤهلة. باقة Pro المدفوعة «قريباً».',
+      'تنتهي تجربتك المجانية خلال أقل من ٢٤ ساعة. بعدها يبقى حسابك مجاني بتنبيهات أبطأ، وأحداثك محفوظة.<br>تبغى وقت إضافي؟ ادعُ صاحبين وتاخذ أسبوع Pro، وكل صاحب زيادة 3 أيام. ' + PRO_AR,
       'Last day of your trial',
-      'Your free trial ends within 24 hours. Your account then stays free with slower alerts and your events are kept. Invite a friend for +1 free day per qualified invite. Paid Pro is coming soon.'
+      'Your free trial ends within 24 hours. Your account then stays free with slower alerts and your events are kept. Invite 2 friends for a free week of Pro, +3 days for each extra friend. ' + PRO_EN
     ),
   };
 }
 
-async function sendMail(to: string, subject: string, html: string): Promise<boolean> {
+export async function sendMail(to: string, subject: string, html: string): Promise<boolean> {
   if (!process.env.RESEND_API_KEY) return false;
   const fromAddr = process.env.RESEND_FROM || 'onboarding@resend.dev';
   const fromName = process.env.RESEND_FROM_NAME || 'SeatX';

@@ -3,6 +3,7 @@ import { postReturnToTelegram } from './telegram';
 import { matchesPrefs, prefsReminderAr } from './alert-prefs';
 import crypto from 'crypto';
 import { pool, notDemoSql } from './db';
+import { EVENT_PLAN_SQL, checkIntervalSeconds } from './plans';
 import { sendAlert, sendAlertWithAgentMessage } from './notify';
 import { updateDemand } from './demand';
 import { sanitizeMetadata } from './metadata';
@@ -458,24 +459,34 @@ export async function runMonitorCycle(): Promise<void> {
     // sleep + potential 3s domain throttle, 40 events fit comfortably in the
     // 15s cycle interval. Overflow events get picked up by the next cycle
     // (ordered by priority_score DESC so the most important always run first).
-    const { rows } = await pool.query(
-      `SELECT * FROM events
-       WHERE (next_check_at IS NULL OR next_check_at <= NOW())
-         AND ${notDemoSql('title')}
-       ORDER BY priority_score DESC, demand_score DESC
-       LIMIT 40`
-    );
+    let rows: any[];
+    try {
+      ({ rows } = await pool.query(
+        `SELECT e.*, ${EVENT_PLAN_SQL} AS plan_type FROM events e
+         WHERE (e.next_check_at IS NULL OR e.next_check_at <= NOW())
+           AND ${notDemoSql('e.title')}
+         ORDER BY (CASE WHEN ${EVENT_PLAN_SQL}='lifetime' THEN 2 WHEN ${EVENT_PLAN_SQL}='pro' THEN 1 ELSE 0 END) DESC, e.priority_score DESC, e.demand_score DESC
+         LIMIT 40`
+      ));
+    } catch (planQueryErr) {
+      // Never let the plan-priority join stop monitoring: fall back to the plain query (everyone at the free interval).
+      console.error('[monitor] plan-priority query failed, using plain query:', (planQueryErr as Error)?.message);
+      ({ rows } = await pool.query(
+        `SELECT * FROM events
+         WHERE (next_check_at IS NULL OR next_check_at <= NOW())
+           AND ${notDemoSql('title')}
+         ORDER BY priority_score DESC, demand_score DESC
+         LIMIT 40`
+      ));
+    }
 
     for (const ev of rows) {
       // Per-domain throttle BEFORE the actual fetch. Two events on the same
       // host now wait 3s minimum between them, regardless of cycle pacing.
       await throttleByDomain(ev.event_url);
       await checkEvent(ev as Event);
-      const planInterval = ev.plan_type === 'lifetime' ? 10
-  : ev.plan_type === 'pro' ? 15
-  : ev.plan_type === 'entry' ? 30
-  : 90; // free = slow
-const interval = planInterval;
+      // Priority checks are real: the interval comes from the best plan among the event's watchers.
+      const interval = checkIntervalSeconds(ev.plan_type);
       await pool.query(
         `UPDATE events SET next_check_at = NOW() + ($1 || ' seconds')::INTERVAL WHERE id = $2`,
         [interval, ev.id]

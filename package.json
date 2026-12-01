@@ -7,7 +7,7 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "dev": "tsx watch src/index.ts",
-    "test": "tsx --test src/referral.test.ts src/feed-distinct.test.ts src/mix.test.ts"
+    "test": "tsx --test src/referral.test.ts src/feed-distinct.test.ts src/mix.test.ts src/p10.test.ts"
   },
   "dependencies": {
     "express": "^4.18.2",

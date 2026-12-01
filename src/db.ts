@@ -409,6 +409,15 @@ export async function setupDB(): Promise<void> {
     // only — cannot touch a real signup or a real allowlisted event. Idempotent
     // (matches nothing once cleaned). The prod DB is internal-only, so this runs
     // from inside the app on boot rather than from a local script.
+    // Billing (Stripe Checkout, env-gated) + self-serve account actions + queue alternatives.
+    `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS stripe_customer_id TEXT`,
+    `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS stripe_subscription_id TEXT`,
+    `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS plan_period TEXT`,
+    `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS cancel_at_period_end BOOLEAN DEFAULT false`,
+    `CREATE TABLE IF NOT EXISTS processed_stripe_events (id TEXT PRIMARY KEY, created_at TIMESTAMPTZ DEFAULT NOW())`,
+    `CREATE TABLE IF NOT EXISTS account_tokens (token_hash TEXT PRIMARY KEY, email TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL, created_at TIMESTAMPTZ DEFAULT NOW())`,
+    `ALTER TABLE queue_watch ADD COLUMN IF NOT EXISTS last_alt_notified_at TIMESTAMPTZ`,
+    `ALTER TABLE queue_watch ADD COLUMN IF NOT EXISTS alt_notified_event_ids TEXT DEFAULT ''`,
     `DELETE FROM subscriptions WHERE email LIKE '%seatxqa.dev' OR email='probe@x.com'`,
     `DELETE FROM referral_events WHERE referred_email LIKE '%seatxqa.dev'`,
     `DELETE FROM accounts WHERE email LIKE '%seatxqa.dev' OR email='probe@x.com'`,
